@@ -2,16 +2,47 @@
 # -*- coding: utf-8 -*-
 import asyncio
 import inspect
+import json
 import logging
-import os, json, math, re, requests, sys, time, uuid
+import math
+import os
+import re
+import time
+import uuid
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
-from zoneinfo import ZoneInfo
 from typing import TYPE_CHECKING, Callable
+from zoneinfo import ZoneInfo
+
+import requests
 from dotenv import load_dotenv
+
+import migrate_db
+from src.signal_bot.services.symbol_resolver import (
+    ResolutionCandidate,
+    ResolutionResult,
+    resolve_instrument,
+)
+from subscriptions import (
+    add_to_watchlist,
+    count_subscribers,
+    describe_backend,
+    donation_totals,
+    get_subscriber,
+    get_user_watchlist,
+    list_recent_donations,
+    load_latest_summary,
+    remove_from_watchlist,
+    save_donation,
+    save_summary,
+    upsert_subscriber,
+)
+from trigger_xrp_bot import render_compact_summary, run_summary_once, send_telegram
+
 try:
-    from telegram import Bot as TelegramBot, KeyboardButton, ReplyKeyboardMarkup
+    from telegram import Bot as TelegramBot
+    from telegram import KeyboardButton, ReplyKeyboardMarkup
     from telegram.error import RetryAfter, TimedOut
     from telegram.ext import CommandHandler
 except ModuleNotFoundError:  # pragma: no cover - fallback when dependency missing
@@ -31,33 +62,10 @@ except ModuleNotFoundError:  # pragma: no cover - fallback when dependency missi
     class TimedOut(Exception):
         pass
 
-SRC_DIR = Path(__file__).resolve().parent / "src"
-if SRC_DIR.exists():
-    sys.path.insert(0, str(SRC_DIR))
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from telegram import Update
     from telegram.ext import ContextTypes
-
-import migrate_db
-
-from signal_bot.services.symbol_resolver import ResolutionCandidate, ResolutionResult, resolve_instrument
-
-from subscriptions import (
-    add_to_watchlist,
-    count_subscribers,
-    describe_backend,
-    donation_totals,
-    get_subscriber,
-    get_user_watchlist,
-    list_recent_donations,
-    load_latest_summary,
-    remove_from_watchlist,
-    save_donation,
-    save_summary,
-    upsert_subscriber,
-)
-from trigger_xrp_bot import render_compact_summary, run_summary_once, send_telegram
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO").upper())
 LOGGER = logging.getLogger("signal_bot.listen_start")
@@ -75,7 +83,7 @@ for candidate in (os.getenv("ENV_FILE"), REPO_ROOT / ".env", Path("~/xrpbot/.env
 BOT_TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
 if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN is required to read Telegram updates")
-API   = f"https://api.telegram.org/bot{BOT_TOKEN}"
+API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 
 BROADCAST_SLEEP_MS = int(os.getenv("BROADCAST_SLEEP_MS", "0"))
 
@@ -99,7 +107,11 @@ class _RequestsBot:
         if allowed_updates:
             params["allowed_updates"] = list(allowed_updates)
         try:
-            response = requests.get(f"https://api.telegram.org/bot{self._token}/getUpdates", params=params, timeout=20 + timeout)
+            response = requests.get(
+                f"https://api.telegram.org/bot{self._token}/getUpdates",
+                params=params,
+                timeout=20 + timeout,
+            )
             response.raise_for_status()
         except Exception as exc:  # pragma: no cover - network fallback
             print(f"Failed to fetch updates via requests: {exc}")
@@ -114,12 +126,18 @@ else:  # pragma: no cover - fallback when dependency missing
     BOT = _RequestsBot(BOT_TOKEN)
 
 ROOT = Path(__file__).resolve().parent
-SUBS_FILE = Path(os.getenv("SUBSCRIBERS_DB_PATH") or os.getenv("SUBSCRIBERS_PATH", str(ROOT / "subscribers.sqlite3"))
-    ).expanduser()
+SUBS_FILE = Path(
+    os.getenv("SUBSCRIBERS_DB_PATH")
+    or os.getenv("SUBSCRIBERS_PATH", str(ROOT / "subscribers.sqlite3"))
+).expanduser()
 OFFSET_FILE = Path(os.getenv("OFFSET_FILE", str(ROOT / "data" / "offset.txt"))).expanduser()
 LEGACY_OFFSET_FILE = Path(os.getenv("LEGACY_OFFSET_FILE", str(ROOT / "offset.json"))).expanduser()
-STATE_FILE = Path(os.getenv("CONVERSATION_STATE_PATH", str(ROOT / "conversation_state.json"))).expanduser()
-SNAPSHOT_PATH = Path(os.getenv("SNAPSHOT_PATH", str(ROOT / "data" / "last_summary.json"))).expanduser()
+STATE_FILE = Path(
+    os.getenv("CONVERSATION_STATE_PATH", str(ROOT / "conversation_state.json"))
+).expanduser()
+SNAPSHOT_PATH = Path(
+    os.getenv("SNAPSHOT_PATH", str(ROOT / "data" / "last_summary.json"))
+).expanduser()
 EXCHANGE_PAIRS_PATH = Path(
     os.getenv("EXCHANGE_PAIRS_PATH", str(ROOT / "data" / "exchange_pairs.json"))
 ).expanduser()
@@ -324,9 +342,7 @@ MENU_MARKUP = {
 
 REMOVE_PAGE_SIZE = 10
 CONTACT_PROMPT_INTERVAL = timedelta(minutes=10)
-CONTACT_PENDING_MESSAGE = (
-    "شماره شما هنوز تأیید نشده است. لطفاً دکمه «📱 ارسال شماره من» را بزنید یا دوباره /start را ارسال کنید."
-)
+CONTACT_PENDING_MESSAGE = "شماره شما هنوز تأیید نشده است. لطفاً دکمه «📱 ارسال شماره من» را بزنید یا دوباره /start را ارسال کنید."
 
 
 def _parse_contact_timestamp(value: str | None) -> datetime | None:
@@ -363,24 +379,18 @@ def ensure_contact_prompt(
         else None
     )
     should_send_keyboard = (
-        not awaiting
-        or prompted_at is None
-        or now - prompted_at >= CONTACT_PROMPT_INTERVAL
+        not awaiting or prompted_at is None or now - prompted_at >= CONTACT_PROMPT_INTERVAL
     )
     record_changed = False
 
     if should_send_keyboard:
         LOGGER.info("Prompting %s to share contact details", chat_id)
-        already_registered = bool(
-            isinstance(existing, dict) and existing.get("phone_number")
-        )
+        already_registered = bool(isinstance(existing, dict) and existing.get("phone_number"))
         if prompt_callback is not None:
             try:
                 prompt_callback(already_registered)
             except Exception as exc:  # pragma: no cover - callback errors
-                LOGGER.warning(
-                    "Contact prompt callback failed for %s: %s", chat_id, exc
-                )
+                LOGGER.warning("Contact prompt callback failed for %s: %s", chat_id, exc)
         else:
             try:
                 send_start_prompt(chat_id, already_registered=already_registered)
@@ -393,12 +403,14 @@ def ensure_contact_prompt(
                 first_name=existing.get("first_name") if isinstance(existing, dict) else None,
                 last_name=existing.get("last_name") if isinstance(existing, dict) else None,
                 username=existing.get("username") if isinstance(existing, dict) else None,
-                is_subscribed=bool(existing.get("is_subscribed")) if isinstance(existing, dict) else False,
+                is_subscribed=bool(existing.get("is_subscribed"))
+                if isinstance(existing, dict)
+                else False,
                 awaiting_contact=True,
                 contact_prompted_at=now,
                 path=SUBS_FILE,
             )
-        except Exception as exc:  # pragma: no cover - db failure
+        except Exception:  # pragma: no cover - db failure
             LOGGER.exception("Failed to record contact prompt state for %s", chat_id)
         else:
             if record_changed:
@@ -411,12 +423,14 @@ def ensure_contact_prompt(
 
     return True, record_changed
 
+
 def load_json(path, default):
     try:
         with open(path, "r") as f:
             return json.load(f)
     except Exception:
         return default
+
 
 def save_json(path, obj):
     with open(path, "w") as f:
@@ -711,7 +725,7 @@ def _build_donation_keyboard() -> dict:
 
 def _make_invoice_payload(chat_id: int | str, amount: int) -> str:
     nonce = uuid.uuid4().hex[:6]
-    return f"don|{chat_id}|{amount}|{int(time.time()*1000)}|{nonce}"
+    return f"don|{chat_id}|{amount}|{int(time.time() * 1000)}|{nonce}"
 
 
 def _handle_invoice_error(chat_id: int | str, error: Exception) -> None:
@@ -727,7 +741,9 @@ def _handle_invoice_error(chat_id: int | str, error: Exception) -> None:
     else:
         description = str(error)
 
-    friendly = "ارسال فاکتور با خطا مواجه شد. لطفاً نسخه تلگرام خود را به‌روز کنید و دوباره تلاش کنید."
+    friendly = (
+        "ارسال فاکتور با خطا مواجه شد. لطفاً نسخه تلگرام خود را به‌روز کنید و دوباره تلاش کنید."
+    )
     if "STAR" in description.upper() or "XTR" in description.upper():
         friendly = (
             "به نظر می‌رسد این دستگاه از پرداخت استارز پشتیبانی نمی‌کند."
@@ -772,7 +788,9 @@ def _send_stars_invoice(state: dict, chat_id: int | str, amount: int) -> bool:
     except requests.RequestException as exc:  # pragma: no cover - network issue
         print(f"Failed to reach Telegram for invoice: {exc}")
         try:
-            send_telegram(str(chat_id), "امکان برقراری ارتباط با تلگرام وجود ندارد. بعداً تلاش کنید.")
+            send_telegram(
+                str(chat_id), "امکان برقراری ارتباط با تلگرام وجود ندارد. بعداً تلاش کنید."
+            )
         except Exception as inner:  # pragma: no cover - notification failure
             print(f"Failed to send invoice fallback message to {chat_id}: {inner}")
         return False
@@ -781,7 +799,7 @@ def _send_stars_invoice(state: dict, chat_id: int | str, amount: int) -> bool:
     try:
         send_telegram(
             str(chat_id),
-            f"فاکتور { _format_stars(amount_int) } ارسال شد. لطفاً در تلگرام پرداخت را تکمیل کنید.",
+            f"فاکتور {_format_stars(amount_int)} ارسال شد. لطفاً در تلگرام پرداخت را تکمیل کنید.",
         )
     except Exception as exc:  # pragma: no cover
         print(f"Failed to send invoice confirmation to {chat_id}: {exc}")
@@ -931,9 +949,7 @@ def handle_admin_donations(chat_id: int | str) -> None:
             lines.append(
                 f"{row['created_at']} – {row['user_id']} – {_format_stars(row['stars_amount'])}"
             )
-    lines.append(
-        f"جمع کل: {totals['count']} پرداخت | {_format_stars(totals['total'])}"
-    )
+    lines.append(f"جمع کل: {totals['count']} پرداخت | {_format_stars(totals['total'])}")
     try:
         send_telegram(str(chat_id), "\n".join(lines))
     except Exception as exc:  # pragma: no cover
@@ -1036,9 +1052,7 @@ def send_menu(chat_id: int | str, *, prepend_text: str | None = None) -> None:
 
 
 def send_unsubscribe_confirmation(chat_id: int | str) -> None:
-    text = (
-        "اشتراک شما غیرفعال شد. برای فعال‌سازی دوباره، هر زمان /start را بفرستید و شماره خود را ارسال کنید."
-    )
+    text = "اشتراک شما غیرفعال شد. برای فعال‌سازی دوباره، هر زمان /start را بفرستید و شماره خود را ارسال کنید."
     payload = {"chat_id": chat_id, "text": text, "reply_markup": {"remove_keyboard": True}}
     resp = requests.post(f"{API}/sendMessage", json=payload, timeout=20)
     resp.raise_for_status()
@@ -1184,9 +1198,13 @@ def _send_remove_page(chat_id: int | str, pairs: list[str], page: int) -> None:
     if len(pairs) > REMOVE_PAGE_SIZE:
         nav_row: list[dict[str, str]] = []
         if page_index > 0:
-            nav_row.append({"text": "« Prev", "callback_data": f"remove_asset:page:{page_index - 1}"})
+            nav_row.append(
+                {"text": "« Prev", "callback_data": f"remove_asset:page:{page_index - 1}"}
+            )
         if page_index < total_pages - 1:
-            nav_row.append({"text": "Next »", "callback_data": f"remove_asset:page:{page_index + 1}"})
+            nav_row.append(
+                {"text": "Next »", "callback_data": f"remove_asset:page:{page_index + 1}"}
+            )
         if nav_row:
             keyboard.append(nav_row)
 
@@ -1293,9 +1311,7 @@ def handle_remove_asset_pick(state: dict, chat_id: int | str, pair: str) -> bool
     return True
 
 
-def handle_remove_asset_confirm(
-    state: dict, chat_id: int | str, pair: str, decision: str
-) -> bool:
+def handle_remove_asset_confirm(state: dict, chat_id: int | str, pair: str, decision: str) -> bool:
     convo = get_conversation(state, chat_id) or {}
     if convo.get("state") != "await_remove_confirm":
         return False
@@ -1421,9 +1437,7 @@ def process_updates(duration_seconds: float | None = None, poll_timeout: float =
                     existing = get_subscriber(chat_id, path=SUBS_FILE)
                     requires_contact = data != "get_updates_now"
                     if requires_contact:
-                        handled, changed = ensure_contact_prompt(
-                            existing, chat_id, command=data
-                        )
+                        handled, changed = ensure_contact_prompt(existing, chat_id, command=data)
                         subs_changed = subs_changed or changed
                         if handled:
                             continue
@@ -1448,10 +1462,14 @@ def process_updates(duration_seconds: float | None = None, poll_timeout: float =
                             page = int(data.rsplit(":", 1)[1])
                         except ValueError:
                             page = 0
-                        state_changed = handle_remove_asset_page(state, chat_id, page) or state_changed
+                        state_changed = (
+                            handle_remove_asset_page(state, chat_id, page) or state_changed
+                        )
                     elif data.startswith("remove_asset:pick:"):
                         pair = data.split(":", 2)[2]
-                        state_changed = handle_remove_asset_pick(state, chat_id, pair) or state_changed
+                        state_changed = (
+                            handle_remove_asset_pick(state, chat_id, pair) or state_changed
+                        )
                     elif data.startswith("remove_asset:confirm:"):
                         parts = data.split(":")
                         if len(parts) == 4:
@@ -1484,7 +1502,9 @@ def process_updates(duration_seconds: float | None = None, poll_timeout: float =
 
                 payment = msg.get("successful_payment")
                 if payment:
-                    state_changed = handle_successful_payment(state, chat_id, payment) or state_changed
+                    state_changed = (
+                        handle_successful_payment(state, chat_id, payment) or state_changed
+                    )
                     continue
 
                 contact = msg.get("contact")
@@ -1523,7 +1543,7 @@ def process_updates(duration_seconds: float | None = None, poll_timeout: float =
                                 chat_id,
                                 phone_for_log,
                             )
-                    except Exception as exc:
+                    except Exception:
                         LOGGER.exception("Failed to save contact for %s", chat_id)
                         saved = None
                     else:
@@ -1550,9 +1570,7 @@ def process_updates(duration_seconds: float | None = None, poll_timeout: float =
 
                 raw_text = msg.get("text") or ""
                 text_lower = raw_text.strip().lower()
-                command_name = (
-                    text_lower.lstrip("/") if text_lower.startswith("/") else text_lower
-                )
+                command_name = text_lower.lstrip("/") if text_lower.startswith("/") else text_lower
 
                 if text_lower == "/debug":
                     if not is_admin(chat_id):
@@ -1575,9 +1593,7 @@ def process_updates(duration_seconds: float | None = None, poll_timeout: float =
                         except Exception as exc:
                             print(f"Failed to send start prompt to {chat_id}: {exc}")
                     else:
-                        handled, changed = ensure_contact_prompt(
-                            existing, chat_id, command="start"
-                        )
+                        handled, changed = ensure_contact_prompt(existing, chat_id, command="start")
                         subs_changed = subs_changed or changed
                     continue
 
@@ -1714,11 +1730,21 @@ def process_updates(duration_seconds: float | None = None, poll_timeout: float =
                             print(f"Failed to notify no-op cancel for {chat_id}: {exc}")
                     continue
 
-                if conversation and conversation.get("state") == "await_donation_custom" and raw_text.strip():
-                    state_changed = handle_donate_custom_text(state, chat_id, raw_text) or state_changed
+                if (
+                    conversation
+                    and conversation.get("state") == "await_donation_custom"
+                    and raw_text.strip()
+                ):
+                    state_changed = (
+                        handle_donate_custom_text(state, chat_id, raw_text) or state_changed
+                    )
                     continue
 
-                if conversation and conversation.get("state") == "await_symbol" and raw_text.strip():
+                if (
+                    conversation
+                    and conversation.get("state") == "await_symbol"
+                    and raw_text.strip()
+                ):
                     state_changed = handle_add_asset_text(state, chat_id, raw_text) or state_changed
                     continue
 
@@ -1781,7 +1807,6 @@ def process_updates(duration_seconds: float | None = None, poll_timeout: float =
         flush_changes()
 
 
-
 async def on_start(update, context):
     chat = getattr(update, "effective_chat", None)
     chat_id = getattr(chat, "id", None)
@@ -1805,11 +1830,7 @@ async def on_start(update, context):
     if prompt_requests:
         already_registered = prompt_requests[-1]
         message = getattr(update, "message", None)
-        if (
-            message is not None
-            and KeyboardButton is not None
-            and ReplyKeyboardMarkup is not None
-        ):
+        if message is not None and KeyboardButton is not None and ReplyKeyboardMarkup is not None:
             keyboard = [[KeyboardButton("📱 ارسال شماره من", request_contact=True)]]
             reply_markup = ReplyKeyboardMarkup(
                 keyboard,

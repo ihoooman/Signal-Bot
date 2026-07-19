@@ -1,8 +1,6 @@
 import logging
-from pathlib import Path
-from unittest import mock
-
 import sqlite3
+from unittest import mock
 
 import migrate_db
 import subscriptions
@@ -47,9 +45,7 @@ def test_migrate_subscribers_postgres():
     rename = [stmt for stmt in statements if "RENAME COLUMN tg_user_id TO chat_id" in stmt]
     assert rename, "Expected rename statement for chat_id"
     added = [
-        stmt
-        for stmt in statements
-        if "ALTER TABLE subscribers ADD COLUMN IF NOT EXISTS" in stmt
+        stmt for stmt in statements if "ALTER TABLE subscribers ADD COLUMN IF NOT EXISTS" in stmt
     ]
     assert any("last_summary_at" in stmt for stmt in added)
     assert any("awaiting_contact" in stmt for stmt in added)

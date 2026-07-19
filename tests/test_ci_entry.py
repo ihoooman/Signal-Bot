@@ -11,15 +11,24 @@ from trigger_xrp_bot import generate_snapshot_payload  # noqa: E402
 class SnapshotTests(unittest.TestCase):
     def test_summary_snapshot_schema(self):
         fake_results = {
-            "BTCUSDT": {"pair": "BTCUSDT", "signal": "BUY", "text": "BUY BTC"},
+            "BTCUSDT": {
+                "pair": "BTCUSDT",
+                "signal": "BUY",
+                "category": "actionable",
+                "text": "BUY BTC",
+            },
             "ETHUSDT": {"pair": "ETHUSDT", "signal": "NO ACTION", "text": "Hold"},
         }
 
-        with mock.patch("trigger_xrp_bot.load_subscribers", return_value=[]), \
-            mock.patch("trigger_xrp_bot._collect_user_targets", return_value={"1": {"BTCUSDT", "ETHUSDT"}}), \
-            mock.patch("trigger_xrp_bot._default_pair_set", return_value={"BTCUSDT", "ETHUSDT"}), \
-            mock.patch("trigger_xrp_bot._evaluate_pairs", return_value=fake_results), \
-            mock.patch("trigger_xrp_bot.tehran_now", return_value="2024-01-01 00:00:00"):
+        with (
+            mock.patch("trigger_xrp_bot.load_subscribers", return_value=[]),
+            mock.patch(
+                "trigger_xrp_bot._collect_user_targets", return_value={"1": {"BTCUSDT", "ETHUSDT"}}
+            ),
+            mock.patch("trigger_xrp_bot._default_pair_set", return_value={"BTCUSDT", "ETHUSDT"}),
+            mock.patch("trigger_xrp_bot._evaluate_pairs", return_value=fake_results),
+            mock.patch("trigger_xrp_bot.tehran_now", return_value="2024-01-01 00:00:00"),
+        ):
             payload = generate_snapshot_payload()
 
         self.assertIn("generated_at", payload)
@@ -33,4 +42,3 @@ class SnapshotTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-

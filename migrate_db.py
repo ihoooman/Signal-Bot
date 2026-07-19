@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Utility to verify database connectivity and run pending migrations."""
+
 from __future__ import annotations
 
 import argparse
@@ -69,9 +70,7 @@ def main() -> None:
         is_subscribed = record.get("is_subscribed")
         awaiting_contact = record.get("awaiting_contact")
         if not isinstance(is_subscribed, bool) or not isinstance(awaiting_contact, bool):
-            raise RuntimeError(
-                "Boolean fields failed coercion; expected bool types after upsert"
-            )
+            raise RuntimeError("Boolean fields failed coercion; expected bool types after upsert")
         logger.info(
             "Boolean verification chat_id=%s subscribed=%s awaiting_contact=%s",
             record.get("chat_id"),

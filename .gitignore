@@ -5,6 +5,7 @@ __pycache__/
 
 # Environments
 .venv/
+.venv*/
 venv/
 ENV/
 bin/
@@ -19,6 +20,11 @@ subscribers.json
 subscribers.sqlite3
 offset.json
 data/offset.txt
+data/last_summary.json
+data/params/
+src/data/
+conversation_state.json
+emergency_state.json
 *.log
 
 # Editors

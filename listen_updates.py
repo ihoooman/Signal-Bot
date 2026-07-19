@@ -29,9 +29,7 @@ async def on_unknown(update, context) -> None:
         if command:
             normalized = command.split("@", 1)[0].lower()
             if normalized in KNOWN_COMMANDS:
-                LOGGER.debug(
-                    "Ignoring known command in unknown handler: command=%s", command
-                )
+                LOGGER.debug("Ignoring known command in unknown handler: command=%s", command)
                 return
     chat = getattr(update, "effective_chat", None)
     LOGGER.info("Routing unknown command for chat_id=%s", getattr(chat, "id", None))
@@ -139,8 +137,7 @@ class _LegacyPollingWorker:
                 self._handle_message(message)
         finally:
             if update_id is not None and (
-                self._last_processed_update_id is None
-                or update_id > self._last_processed_update_id
+                self._last_processed_update_id is None or update_id > self._last_processed_update_id
             ):
                 self._last_processed_update_id = update_id
                 next_offset = update_id + 1
@@ -177,20 +174,17 @@ class _LegacyPollingWorker:
             return
         if data == "add_asset_start":
             self._state_changed = (
-                listen_start.handle_add_asset_start(self._state, chat_id)
-                or self._state_changed
+                listen_start.handle_add_asset_start(self._state, chat_id) or self._state_changed
             )
             return
         if data == "remove_asset_start":
             self._state_changed = (
-                listen_start.handle_remove_asset_start(self._state, chat_id)
-                or self._state_changed
+                listen_start.handle_remove_asset_start(self._state, chat_id) or self._state_changed
             )
             return
         if data == "donate_stars_start":
             self._state_changed = (
-                listen_start.handle_donate_stars_start(self._state, chat_id)
-                or self._state_changed
+                listen_start.handle_donate_stars_start(self._state, chat_id) or self._state_changed
             )
             return
         if data.startswith("donate:tier:"):
@@ -199,8 +193,7 @@ class _LegacyPollingWorker:
             except ValueError:
                 amount = 0
             self._state_changed = (
-                listen_start.handle_donate_tier(self._state, chat_id, amount)
-                or self._state_changed
+                listen_start.handle_donate_tier(self._state, chat_id, amount) or self._state_changed
             )
             return
         if data == "donate:custom":
@@ -231,9 +224,7 @@ class _LegacyPollingWorker:
             if len(parts) == 4:
                 _, _, pair, decision = parts
                 self._state_changed = (
-                    listen_start.handle_remove_asset_confirm(
-                        self._state, chat_id, pair, decision
-                    )
+                    listen_start.handle_remove_asset_confirm(self._state, chat_id, pair, decision)
                     or self._state_changed
                 )
             return
@@ -286,7 +277,7 @@ class _LegacyPollingWorker:
             "/donate",
             "donate",
             "/start",
-            "start"
+            "start",
         }
         if text_lower in contact_required_commands:
             handled, changed = listen_start.ensure_contact_prompt(existing, chat_id)
@@ -303,20 +294,17 @@ class _LegacyPollingWorker:
             return
         if text_lower in ("/donate", "donate"):
             self._state_changed = (
-                listen_start.handle_donate_stars_start(self._state, chat_id)
-                or self._state_changed
+                listen_start.handle_donate_stars_start(self._state, chat_id) or self._state_changed
             )
             return
         if text_lower in ("/add", "add"):
             self._state_changed = (
-                listen_start.handle_add_asset_start(self._state, chat_id)
-                or self._state_changed
+                listen_start.handle_add_asset_start(self._state, chat_id) or self._state_changed
             )
             return
         if text_lower in ("/remove", "remove"):
             self._state_changed = (
-                listen_start.handle_remove_asset_start(self._state, chat_id)
-                or self._state_changed
+                listen_start.handle_remove_asset_start(self._state, chat_id) or self._state_changed
             )
             return
         if text_lower.startswith("/terms"):
@@ -354,9 +342,7 @@ class _LegacyPollingWorker:
             and raw_text.strip()
         ):
             self._state_changed = (
-                listen_start.handle_donate_custom_text(
-                    self._state, chat_id, raw_text
-                )
+                listen_start.handle_donate_custom_text(self._state, chat_id, raw_text)
                 or self._state_changed
             )
             return
@@ -382,11 +368,7 @@ class _LegacyPollingWorker:
         if not phone:
             return
         sender = message.get("from", {}) or {}
-        first_name = (
-            contact.get("first_name")
-            or sender.get("first_name")
-            or ""
-        )
+        first_name = contact.get("first_name") or sender.get("first_name") or ""
         last_name = contact.get("last_name") or sender.get("last_name") or ""
         username = sender.get("username") or ""
         try:
@@ -521,12 +503,7 @@ def run_polling_main() -> None:
                 return
         await worker.process_update(update)
 
-    app = (
-        ApplicationBuilder()
-        .token(get_bot_token())
-        .concurrent_updates(False)
-        .build()
-    )
+    app = ApplicationBuilder().token(get_bot_token()).concurrent_updates(False).build()
     _register_handlers(app, _dispatch)
     import listen_start
 

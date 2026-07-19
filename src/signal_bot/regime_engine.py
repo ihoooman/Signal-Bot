@@ -4,6 +4,7 @@ import json
 import logging
 import math
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Dict, Iterable, Literal
 
@@ -25,6 +26,10 @@ DEFAULT_PARAMS = {
     "calibration": {
         "BUY": 1.0,
         "SELL": 1.0,
+    },
+    "backtest": {
+        "status": "not_run",
+        "sample_size": 0,
     },
 }
 
@@ -138,7 +143,9 @@ def adx(df: pd.DataFrame, period: int = 14) -> pd.Series:
     return dx.ewm(alpha=1 / period, adjust=False).mean()
 
 
-def macd(series: pd.Series, fast: int = 12, slow: int = 26, signal: int = 9) -> tuple[pd.Series, pd.Series, pd.Series]:
+def macd(
+    series: pd.Series, fast: int = 12, slow: int = 26, signal: int = 9
+) -> tuple[pd.Series, pd.Series, pd.Series]:
     fast_line = ema(series, fast)
     slow_line = ema(series, slow)
     line = fast_line - slow_line
@@ -147,7 +154,9 @@ def macd(series: pd.Series, fast: int = 12, slow: int = 26, signal: int = 9) -> 
     return line, signal_line, hist
 
 
-def bollinger_bands(series: pd.Series, length: int = 20, std_dev: float = 2.0) -> tuple[pd.Series, pd.Series, pd.Series]:
+def bollinger_bands(
+    series: pd.Series, length: int = 20, std_dev: float = 2.0
+) -> tuple[pd.Series, pd.Series, pd.Series]:
     mid = series.rolling(window=length, min_periods=length).mean()
     std = series.rolling(window=length, min_periods=length).std(ddof=0)
     upper = mid + std_dev * std
@@ -311,7 +320,9 @@ def _compute_features(df: pd.DataFrame) -> tuple[dict[str, float], dict[str, flo
     bb_width_val = float(bb_width.iloc[-1]) if not np.isnan(bb_width.iloc[-1]) else 0.0
     bb_width_window = bb_width.iloc[-50:].dropna()
     bb_width_med = float(bb_width_window.median()) if not bb_width_window.empty else bb_width_val
-    bb_width_std = float(bb_width_window.std()) if not bb_width_window.empty else max(abs(bb_width_val), 1e-3)
+    bb_width_std = (
+        float(bb_width_window.std()) if not bb_width_window.empty else max(abs(bb_width_val), 1e-3)
+    )
     adx_val = float(adx_series.iloc[-1]) if not np.isnan(adx_series.iloc[-1]) else 15.0
     momentum_val = float(close.pct_change(5).iloc[-1]) if len(close) >= 6 else 0.0
     atr_norm = atr_val / price if price else 0.0
@@ -330,7 +341,9 @@ def _compute_features(df: pd.DataFrame) -> tuple[dict[str, float], dict[str, flo
         "adx_norm": _tanh_norm(adx_val - 25.0, 25.0),
         "supertrend_align": 1.0 if st_dir > 0 else -1.0,
         "vwap_pullback_score": _tanh_norm(vwap_val - price, max(atr_val, price * 0.01)),
-        "atr_vol_norm": _tanh_norm(atr_norm - np.mean(atr_series.tail(30) / (close.tail(30) + 1e-12)), 0.02),
+        "atr_vol_norm": _tanh_norm(
+            atr_norm - np.mean(atr_series.tail(30) / (close.tail(30) + 1e-12)), 0.02
+        ),
         "momentum": _tanh_norm(momentum_val, 0.05),
         "volatility_regime": _tanh_norm(bb_width_val / (price + 1e-9) - 0.02, 0.02),
     }
@@ -376,12 +389,22 @@ def evaluate_timeframe(
         )
 
     features, meta = _compute_features(df)
-    contributions = {name: FEATURE_WEIGHTS.get(name, 0.0) * features.get(name, 0.0) for name in FEATURE_WEIGHTS}
+    contributions = {
+        name: FEATURE_WEIGHTS.get(name, 0.0) * features.get(name, 0.0) for name in FEATURE_WEIGHTS
+    }
     raw_score = sum(contributions.values())
 
     adx_norm = max(0.0, features.get("adx_norm", 0.0))
     macd_down_strength = max(0.0, -features.get("macd_cross_score", 0.0))
-    trend_down = 1.0 if (meta.get("ema200_slope", 0.0) < 0 and meta.get("supertrend", 1.0) < 0 and meta.get("price", 0.0) < meta.get("ema50", 0.0)) else 0.0
+    trend_down = (
+        1.0
+        if (
+            meta.get("ema200_slope", 0.0) < 0
+            and meta.get("supertrend", 1.0) < 0
+            and meta.get("price", 0.0) < meta.get("ema50", 0.0)
+        )
+        else 0.0
+    )
     continuation_boost = trend_down * macd_down_strength * adx_norm
     if continuation_boost > 0:
         penalty = BEAR_CONT_K * continuation_boost
@@ -411,7 +434,9 @@ def evaluate_timeframe(
     prob_sell = calibrate_probability(prob_sell, params, "SELL")
 
     reasons: list[str] = []
-    for name, value in sorted(contributions.items(), key=lambda item: abs(item[1]), reverse=True)[:4]:
+    for name, value in sorted(contributions.items(), key=lambda item: abs(item[1]), reverse=True)[
+        :4
+    ]:
         text = _describe_feature(name, value)
         if text and text not in reasons:
             reasons.append(text)
@@ -513,7 +538,9 @@ def build_evaluation_result(
         label: (
             float(details.get("confidence", details.get("prob", 0.0))) / 100.0
             if isinstance(details, dict) and "confidence" in details
-            else float(details) if isinstance(details, (int, float)) else 0.0
+            else float(details)
+            if isinstance(details, (int, float))
+            else 0.0
         )
         for label, details in (mtf or {}).items()
     }
@@ -559,29 +586,135 @@ def rolling_backtest(
     target_pair: str,
     params: dict,
     lookback: int = 90,
+    *,
+    horizon_bars: int = 1,
+    cost_bps: float = 10.0,
+    min_history: int = 50,
+    min_calibration_samples: int = 8,
 ) -> dict:
-    df = fetcher(symbol, target_pair, "1d").tail(lookback)
-    if df.empty:
-        return params
+    """Calibrate probabilities using a no-lookahead walk-forward simulation.
 
-    df = df.copy()
-    eval_tf = evaluate_timeframe(df, "1d", params)
-    precision_buy = 0.9 if eval_tf.raw_score > 0 else 0.6
-    precision_sell = 0.9 if eval_tf.raw_score < 0 else 0.6
-    calib = {
-        "BUY": precision_buy,
-        "SELL": precision_sell,
+    Each prediction is made with candles available at that point in history;
+    the outcome is measured ``horizon_bars`` later after estimated round-trip
+    costs.  Calibration is updated only when a direction has enough samples.
+    """
+
+    horizon_bars = max(1, int(horizon_bars))
+    min_history = max(50, int(min_history))
+    raw = fetcher(symbol, target_pair, "1d")
+    required_rows = min_history + horizon_bars + 1
+    if raw.empty or len(raw) < required_rows:
+        result = json.loads(json.dumps(params))
+        result["backtest"] = {
+            "status": "insufficient_data",
+            "sample_size": 0,
+            "required_rows": required_rows,
+            "available_rows": len(raw),
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        return result
+
+    df = raw.tail(max(int(lookback), required_rows)).reset_index(drop=True).copy()
+    evaluation_params = json.loads(json.dumps(params))
+    evaluation_params["calibration"] = {"BUY": 1.0, "SELL": 1.0}
+
+    predictions: list[dict[str, float | str | bool]] = []
+    cost_rate = max(0.0, float(cost_bps)) / 10_000.0
+    last_predictable_index = len(df) - horizon_bars
+    for index in range(min_history - 1, last_predictable_index):
+        history = df.iloc[: index + 1]
+        score = evaluate_timeframe(history, "1d", evaluation_params)
+        entry_price = float(df.iloc[index]["close"])
+        exit_price = float(df.iloc[index + horizon_bars]["close"])
+        if entry_price <= 0 or exit_price <= 0:
+            continue
+
+        forward_return = (exit_price - entry_price) / entry_price
+        direction = "BUY" if score.prob_buy >= score.prob_sell else "SELL"
+        probability = float(score.prob_buy) if direction == "BUY" else float(score.prob_sell)
+        signed_return = forward_return if direction == "BUY" else -forward_return
+        strategy_return = signed_return - cost_rate
+        buy_outcome = 1.0 if forward_return > cost_rate else 0.0
+        predictions.append(
+            {
+                "direction": direction,
+                "probability": probability,
+                "buy_probability": float(score.prob_buy),
+                "buy_outcome": buy_outcome,
+                "strategy_return": strategy_return,
+                "win": strategy_return > 0.0,
+            }
+        )
+
+    result = json.loads(json.dumps(params))
+    if not predictions:
+        result["backtest"] = {
+            "status": "insufficient_data",
+            "sample_size": 0,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        return result
+
+    def direction_stats(direction: str) -> tuple[int, float, float, float]:
+        rows = [row for row in predictions if row["direction"] == direction]
+        if not rows:
+            return 0, 0.0, 0.0, 1.0
+        win_rate = float(np.mean([bool(row["win"]) for row in rows]))
+        mean_probability = float(np.mean([float(row["probability"]) for row in rows]))
+        factor = 1.0
+        if len(rows) >= min_calibration_samples and mean_probability > 0:
+            factor = max(0.8, min(1.2, win_rate / mean_probability))
+        return len(rows), win_rate, mean_probability, factor
+
+    buy_samples, buy_win_rate, buy_mean_probability, buy_factor = direction_stats("BUY")
+    sell_samples, sell_win_rate, sell_mean_probability, sell_factor = direction_stats("SELL")
+    brier_score = float(
+        np.mean(
+            [
+                (float(row["buy_probability"]) - float(row["buy_outcome"])) ** 2
+                for row in predictions
+            ]
+        )
+    )
+
+    returns = [float(row["strategy_return"]) for row in predictions]
+    equity = 1.0
+    peak = 1.0
+    max_drawdown = 0.0
+    for strategy_return in returns:
+        equity *= max(1e-9, 1.0 + strategy_return)
+        peak = max(peak, equity)
+        max_drawdown = min(max_drawdown, equity / peak - 1.0)
+
+    result.setdefault("calibration", {})
+    result["calibration"].update({"BUY": buy_factor, "SELL": sell_factor})
+    result["backtest"] = {
+        "status": "complete",
+        "sample_size": len(predictions),
+        "buy_samples": buy_samples,
+        "sell_samples": sell_samples,
+        "buy_win_rate": round(buy_win_rate, 6),
+        "sell_win_rate": round(sell_win_rate, 6),
+        "buy_mean_probability": round(buy_mean_probability, 6),
+        "sell_mean_probability": round(sell_mean_probability, 6),
+        "brier_score": round(brier_score, 6),
+        "expectancy": round(float(np.mean(returns)), 8),
+        "max_drawdown": round(max_drawdown, 8),
+        "horizon_bars": horizon_bars,
+        "cost_bps": float(cost_bps),
+        "updated_at": datetime.now(timezone.utc).isoformat(),
     }
-    params = dict(params)
-    params.setdefault("calibration", {})
-    params["calibration"].update(calib)
-    return params
+    return result
 
 
-def run_optimize(symbols: Iterable[tuple[str, str]], fetcher: Callable[[str, str, str], pd.DataFrame], defaults: dict | None = None) -> dict[str, Path]:
+def run_optimize(
+    symbols: Iterable[tuple[str, str]],
+    fetcher: Callable[[str, str, str], pd.DataFrame],
+    defaults: dict | None = None,
+) -> dict[str, Path]:
     results: dict[str, Path] = {}
     for symbol, pair in symbols:
-        params = load_symbol_params(symbol)
+        params = json.loads(json.dumps(defaults or load_symbol_params(symbol)))
         merged = rolling_backtest(symbol, fetcher, pair, params)
         path = save_symbol_params(symbol, merged)
         results[symbol] = path

@@ -11,39 +11,19 @@ import os
 import sys
 import time
 from collections import defaultdict
-from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Sequence
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
 import requests
 from dotenv import load_dotenv
-from zoneinfo import ZoneInfo
 
-
-import os
-import sys
-from pathlib import Path
-import numpy as np
-import pandas as pd
-import requests
-from dotenv import load_dotenv
-from zoneinfo import ZoneInfo
-
-def get_bot_token() -> str:
-    token = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
-    if not token:
-        raise RuntimeError("BOT_TOKEN is required (set in .env or environment)")
-    return token
-
-SRC_DIR = Path(__file__).resolve().parent / "src"
-if SRC_DIR.exists():
-    sys.path.insert(0, str(SRC_DIR))
-
-from signal_bot import regime_engine
-from signal_bot.services.instruments import (
+from src.signal_bot import regime_engine
+from src.signal_bot.data_quality import validate_ohlcv
+from src.signal_bot.services.instruments import (
     get_default_pairs,
     get_instrument_by_pair,
 )
@@ -51,8 +31,21 @@ from subscriptions import (
     describe_backend,
     ensure_database_ready,
     get_user_watchlist,
+    load_model_params,
     load_subscribers,
+    record_signal_events,
+    save_model_params,
+    settle_due_signal_events,
+    signal_performance_summary,
 )
+
+
+def get_bot_token() -> str:
+    token = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
+    if not token:
+        raise RuntimeError("BOT_TOKEN is required (set in .env or environment)")
+    return token
+
 
 logging.basicConfig(level=logging.INFO)
 LOGGER = logging.getLogger(__name__)
@@ -76,6 +69,8 @@ for candidate in _ENV_CANDIDATES:
 _TELEGRAM_FALLBACK_CHAT = os.getenv("TELEGRAM_CHAT_ID")
 CRYPTOCOMPARE_API_KEY = os.getenv("CRYPTOCOMPARE_API_KEY")
 BROADCAST_SLEEP_MS = int(os.getenv("BROADCAST_SLEEP_MS", "0"))
+MODEL_VERSION = "2.1"
+RESULT_HORIZON_HOURS = int(os.getenv("RESULT_HORIZON_HOURS", "24"))
 
 CONF_MIN = float(os.getenv("CONF_MIN", "0.70"))
 MIN_SIGNALS = int(os.getenv("MIN_SIGNALS", "8"))
@@ -95,25 +90,13 @@ _SUBS_OVERRIDE = os.getenv("SUBSCRIBERS_DB_PATH") or os.getenv("SUBSCRIBERS_PATH
 SUBSCRIBERS_PATH = (
     Path(_SUBS_OVERRIDE).expanduser()
     if _SUBS_OVERRIDE
-    else (
-        _DEFAULT_SUBS
-        if os.path.exists(os.path.dirname(__file__))
-        else _ALT_SUBS
-    )
+    else (_DEFAULT_SUBS if os.path.exists(os.path.dirname(__file__)) else _ALT_SUBS)
 )
 
 _DEFAULT_EMERGENCY_STATE = Path(__file__).with_name("emergency_state.json")
 _BACKOFF_SCHEDULE = (0.5, 1.0, 2.0)
 
 LOGGER.info("Subscriber storage backend: %s", describe_backend(path=SUBSCRIBERS_PATH))
-
-
-# ========= Helper dataclasses =========
-@dataclass
-class Instrument:
-    symbol: str
-    display_name: str
-    pair: str
 
 
 # ========= Subscriber helpers =========
@@ -200,6 +183,7 @@ def broadcast(text: str, chat_ids: list[str], *, job: str, events: list[dict[str
 
 # ========= Data fetching =========
 CRYPTOCOMPARE_BASE = "https://min-api.cryptocompare.com/data/v2"
+BINANCE_MARKET_BASE = "https://data-api.binance.vision/api/v3"
 TIMEFRAME_CONFIG: tuple[tuple[str, str, float], ...] = (
     ("1d", "1D", 0.5),
     ("4h", "4H", 0.3),
@@ -210,27 +194,106 @@ COOLDOWN_BARS = 4
 _LAST_SIGNAL_BAR: dict[str, dict[str, dict[str, int]]] = defaultdict(lambda: defaultdict(dict))
 
 
+def _fetch_binance_ohlcv(symbol: str, quote: str, timeframe: str, limit: int) -> pd.DataFrame:
+    intervals = {"1d": "1d", "4h": "4h", "15m": "15m"}
+    if timeframe not in intervals:
+        raise ValueError(f"Unsupported timeframe: {timeframe}")
+    pair = f"{symbol}{quote}".upper()
+    response = requests.get(
+        f"{BINANCE_MARKET_BASE}/klines",
+        params={
+            "symbol": pair,
+            "interval": intervals[timeframe],
+            "limit": min(1000, int(limit)),
+        },
+        timeout=20,
+    )
+    response.raise_for_status()
+    payload = response.json()
+    if not isinstance(payload, list):
+        raise RuntimeError(f"Binance kline error for {pair}: {payload}")
+    frame = pd.DataFrame(
+        [row[:6] for row in payload],
+        columns=["time", "open", "high", "low", "close", "volume"],
+    )
+    validated, report = validate_ohlcv(frame, timeframe, source="Binance")
+    LOGGER.info(
+        "data_quality provider=Binance pair=%s timeframe=%s usable=%s "
+        "invalid=%s duplicates=%s incomplete_removed=%s age_seconds=%.0f",
+        pair,
+        timeframe,
+        report.rows_usable,
+        report.invalid_rows_removed,
+        report.duplicates_removed,
+        report.incomplete_candle_removed,
+        report.age_seconds,
+    )
+    return validated
+
+
 def fetch_cc(symbol: str, tsym: str, timeframe: str, limit: int = 400) -> pd.DataFrame:
+    """Fetch validated candles from CryptoCompare with a Binance fallback."""
+
     if timeframe == "1d":
         url = f"{CRYPTOCOMPARE_BASE}/histoday?fsym={symbol}&tsym={tsym}&limit={limit}"
     elif timeframe == "4h":
         url = f"{CRYPTOCOMPARE_BASE}/histohour?fsym={symbol}&tsym={tsym}&aggregate=4&limit={limit}"
     elif timeframe == "15m":
-        url = f"{CRYPTOCOMPARE_BASE}/histominute?fsym={symbol}&tsym={tsym}&aggregate=15&limit={limit}"
+        url = (
+            f"{CRYPTOCOMPARE_BASE}/histominute?fsym={symbol}&tsym={tsym}&aggregate=15&limit={limit}"
+        )
     else:
         raise ValueError(f"Unsupported timeframe: {timeframe}")
-    headers = {"Authorization": f"Apikey {CRYPTOCOMPARE_API_KEY}"} if CRYPTOCOMPARE_API_KEY else {}
-    response = requests.get(url, headers=headers, timeout=20)
-    response.raise_for_status()
-    payload = response.json()
-    if payload.get("Response") != "Success":
-        raise RuntimeError(f"CryptoCompare error: {payload.get('Message')}")
-    data = payload["Data"]["Data"]
-    df = pd.DataFrame(data)
-    df.rename(columns={"volumeto": "volume"}, inplace=True)
-    for column in ("open", "high", "low", "close", "volume"):
-        df[column] = df[column].astype(float)
-    return df
+    crypto_error: Exception | None = None
+    if CRYPTOCOMPARE_API_KEY:
+        try:
+            response = requests.get(
+                url,
+                headers={"Authorization": f"Apikey {CRYPTOCOMPARE_API_KEY}"},
+                timeout=20,
+            )
+            response.raise_for_status()
+            payload = response.json()
+            if payload.get("Response") != "Success":
+                raise RuntimeError(f"CryptoCompare error: {payload.get('Message')}")
+            frame = pd.DataFrame(payload["Data"]["Data"])
+            frame.rename(columns={"volumeto": "volume"}, inplace=True)
+            validated, report = validate_ohlcv(
+                frame,
+                timeframe,
+                source="CryptoCompare",
+            )
+            LOGGER.info(
+                "data_quality provider=CryptoCompare symbol=%s quote=%s "
+                "timeframe=%s usable=%s invalid=%s duplicates=%s "
+                "incomplete_removed=%s age_seconds=%.0f",
+                symbol,
+                tsym,
+                timeframe,
+                report.rows_usable,
+                report.invalid_rows_removed,
+                report.duplicates_removed,
+                report.incomplete_candle_removed,
+                report.age_seconds,
+            )
+            return validated
+        except Exception as exc:
+            crypto_error = exc
+            LOGGER.warning(
+                "CryptoCompare failed for %s%s %s; trying Binance: %s",
+                symbol,
+                tsym,
+                timeframe,
+                exc,
+            )
+
+    if tsym.upper() in {"USDT", "USDC"}:
+        return _fetch_binance_ohlcv(symbol, tsym, timeframe, limit)
+    if crypto_error:
+        raise RuntimeError(
+            f"No healthy OHLCV provider for {symbol}{tsym} {timeframe}"
+        ) from crypto_error
+    raise RuntimeError("CRYPTOCOMPARE_API_KEY is required for non-Binance quote currencies")
 
 
 # ========= Market context =========
@@ -245,25 +308,49 @@ def _market_change(symbol: str, data: dict) -> float | None:
 
 
 def fetch_market_context() -> dict[str, float | str | None]:
-    symbols = "BTC,TOTAL"
-    params = {"fsyms": symbols, "tsyms": "USD"}
-    headers = {"Authorization": f"Apikey {CRYPTOCOMPARE_API_KEY}"} if CRYPTOCOMPARE_API_KEY else {}
-    try:
-        response = requests.get(MARKET_URL, params=params, headers=headers, timeout=20)
-        response.raise_for_status()
-        data = response.json()
-    except Exception as exc:  # pragma: no cover - network dependent fallback
-        LOGGER.warning("Failed to fetch market context: %s", exc)
-        return {"btc_24h": None, "total_24h": None, "risk": "neutral"}
+    btc: float | None = None
+    total: float | None = None
+    source = "Binance"
+    if CRYPTOCOMPARE_API_KEY:
+        try:
+            response = requests.get(
+                MARKET_URL,
+                params={"fsyms": "BTC,TOTAL", "tsyms": "USD"},
+                headers={"Authorization": f"Apikey {CRYPTOCOMPARE_API_KEY}"},
+                timeout=20,
+            )
+            response.raise_for_status()
+            data = response.json()
+            btc = _market_change("BTC", data)
+            total = _market_change("TOTAL", data)
+            source = "CryptoCompare"
+        except Exception as exc:  # pragma: no cover - network dependent fallback
+            LOGGER.warning("CryptoCompare market context failed: %s", exc)
 
-    btc = _market_change("BTC", data)
-    total = _market_change("TOTAL", data)
+    if btc is None:
+        try:
+            response = requests.get(
+                f"{BINANCE_MARKET_BASE}/ticker/24hr",
+                params={"symbol": "BTCUSDT"},
+                timeout=20,
+            )
+            response.raise_for_status()
+            btc = float(response.json()["priceChangePercent"])
+            source = "Binance"
+        except Exception as exc:  # pragma: no cover - network dependent fallback
+            LOGGER.warning("Binance market context failed: %s", exc)
+
     risk = "neutral"
     if btc is not None and btc <= -3.0:
         risk = "bear"
     elif btc is not None and btc >= 3.0:
         risk = "bull"
-    return {"btc_24h": btc, "total_24h": total, "risk": risk}
+    return {
+        "btc_24h": btc,
+        "total_24h": total,
+        "risk": risk,
+        "source": source if btc is not None else "unavailable",
+    }
 
 
 def _apply_market_adjustments(
@@ -311,9 +398,9 @@ def _update_cooldown(pair_label: str, timeframe: str, direction: str, bar_index:
 
 
 # ========= Evaluation =========
-def _fetch_timeframe(symbol: str, timeframe: str) -> pd.DataFrame:
+def _fetch_timeframe(symbol: str, timeframe: str, quote: str = "USD") -> pd.DataFrame:
     limit = 360 if timeframe == "1d" else 520
-    return fetch_cc(symbol, "USD", timeframe, limit=limit)
+    return fetch_cc(symbol, quote, timeframe, limit=limit)
 
 
 def _dominant_regime(scores: dict[str, regime_engine.TimeframeScore]) -> str:
@@ -337,13 +424,18 @@ def evaluate_symbol(
     *,
     market_context: dict[str, float | str | None] | None = None,
 ) -> dict[str, object]:
-    params = regime_engine.load_symbol_params(symbol)
+    params = load_model_params(symbol, path=_subscriber_store_path())
+    if not params:
+        params = regime_engine.load_symbol_params(symbol)
+    instrument = get_instrument_by_pair(pair)
+    quote = instrument.quote if instrument else "USD"
     scores: dict[str, regime_engine.TimeframeScore] = {}
     mtf_values: dict[str, float] = {}
-    mtf_full: dict[str, dict[str, float]] = {}
+    mtf_full: dict[str, dict[str, object]] = {}
+    data_quality: dict[str, dict[str, object]] = {}
 
     for label, timeframe, _weight in TIMEFRAME_CONFIG:
-        df = _fetch_timeframe(symbol, label)
+        df = _fetch_timeframe(symbol, label, quote)
         bar_index = len(df) - 1 if not df.empty else -1
         cooldown = _cooldown_lookup(pair, label, max(bar_index, 0))
         score = regime_engine.evaluate_timeframe(
@@ -359,7 +451,11 @@ def evaluate_symbol(
             "prob_sell": score.prob_sell,
             "raw_score": score.raw_score,
             "regime": score.regime,
+            "price": float(score.meta.get("price", 0.0)),
         }
+        quality = df.attrs.get("data_quality")
+        if isinstance(quality, dict):
+            data_quality[label] = dict(quality)
         if bar_index >= 0:
             _update_cooldown(pair, label, "BUY" if score.raw_score >= 0 else "SELL", bar_index)
 
@@ -375,7 +471,7 @@ def evaluate_symbol(
     if not reasons:
         reasons.append("Mixed signals")
 
-    signal = "BUY" if prob_buy >= prob_sell else "SELL"
+    directional_bias = "BUY" if prob_buy >= prob_sell else "SELL"
     max_prob = float(max(prob_buy, prob_sell))
     confidence = int(round(max_prob * 100))
     category = "experimental"
@@ -383,9 +479,27 @@ def evaluate_symbol(
         category = "actionable"
     elif WATCH_BAND_LOW <= max_prob < CONF_MIN:
         category = "watch"
+    signal = directional_bias if max_prob >= WATCH_BAND_LOW else "NO ACTION"
 
     for label, score in scores.items():
-        mtf_values[label] = float(score.prob_buy if signal == "BUY" else score.prob_sell)
+        mtf_values[label] = float(score.prob_buy if directional_bias == "BUY" else score.prob_sell)
+
+    preferred_price = 0.0
+    for label in ("15m", "4h", "1d"):
+        details = mtf_full.get(label) or {}
+        candidate = float(details.get("price") or 0.0)
+        if candidate > 0:
+            preferred_price = candidate
+            break
+    data_timestamp = None
+    data_source = "unavailable"
+    for label in ("15m", "4h", "1d"):
+        candidate_quality = data_quality.get(label) or {}
+        candidate_timestamp = candidate_quality.get("last_closed_at")
+        if candidate_timestamp:
+            data_timestamp = str(candidate_timestamp)
+            data_source = str(candidate_quality.get("source") or "unavailable")
+            break
 
     regime = _dominant_regime(scores)
     payload = regime_engine.build_evaluation_payload(
@@ -409,6 +523,13 @@ def evaluate_symbol(
             "mtf_full": mtf_full,
             "max_prob": max_prob,
             "market_context": market_context,
+            "bias": directional_bias,
+            "current_price": preferred_price,
+            "data_timestamp": data_timestamp,
+            "data_quality": data_quality,
+            "source": data_source,
+            "model_version": MODEL_VERSION,
+            "backtest": params.get("backtest") or {},
         }
     )
     return payload
@@ -416,11 +537,14 @@ def evaluate_symbol(
 
 # ========= Selection =========
 def _select_top_signals(results: list[dict[str, object]]) -> list[dict[str, object]]:
+    errors = [res for res in results if res.get("category") == "error"]
     actionable = [res for res in results if res.get("category") == "actionable"]
     watch = [res for res in results if res.get("category") == "watch"]
-    others = [res for res in results if res.get("category") not in {"actionable", "watch"}]
+    others = [res for res in results if res.get("category") not in {"actionable", "watch", "error"}]
 
-    key = lambda res: float(res.get("max_prob") or 0.0)
+    def key(res: dict[str, object]) -> float:
+        return float(res.get("max_prob") or 0.0)
+
     actionable.sort(key=key, reverse=True)
     watch.sort(key=key, reverse=True)
     others.sort(key=key, reverse=True)
@@ -443,11 +567,12 @@ def _select_top_signals(results: list[dict[str, object]]) -> list[dict[str, obje
             continue
         seen.add(pair)
         ordered.append(res)
+    ordered.extend(errors)
     return ordered
 
 
 # ========= Formatting =========
-SOURCES_LINE = "Sources: TradingView (USD pairs), CryptoCompare, CoinMarketCap"
+SOURCES_LINE = "Sources: validated closed OHLCV provider shown per signal"
 
 
 def _reason_text(result: dict[str, object]) -> str:
@@ -467,17 +592,31 @@ def build_summary_line(result: dict[str, object]) -> str:
     prob_sell = float(result.get("prob_sell", 0.0))
     category = str(result.get("category") or "experimental")
     reasons = _reason_text(result)
+    data_timestamp = str(result.get("data_timestamp") or "")
+    backtest = result.get("backtest") or {}
 
-    if category == "watch":
+    if category == "error":
+        return f"⚠️ {pair} → DATA UNAVAILABLE · {reasons}"
+    if signal == "NO ACTION":
+        emoji = "⚪"
+    elif category == "watch":
         emoji = "🟡"
     elif category == "experimental":
         emoji = "⚪" if signal not in {"SELL"} else "⚪"
     else:
         emoji = "🟢" if signal == "BUY" else "🔴"
-    return (
+    line = (
         f"{emoji} {pair} → {signal} (Confidence: {confidence}%) · "
         f"p_buy={prob_buy:.2f} p_sell={prob_sell:.2f} · {reasons}"
     )
+    if data_timestamp:
+        line += f" · closed={data_timestamp}"
+    source = str(result.get("source") or "")
+    if source:
+        line += f" · source={source}"
+    if isinstance(backtest, dict) and backtest.get("status") == "complete":
+        line += f" · calibrated_n={int(backtest.get('sample_size') or 0)}"
+    return line
 
 
 def build_message_block(symbol_name: str, symbol_pair: str, result: dict[str, object]) -> str:
@@ -496,15 +635,18 @@ def build_message_block(symbol_name: str, symbol_pair: str, result: dict[str, ob
 
 def format_summary_report(results: list[dict[str, object]]) -> str:
     dt = tehran_now()
-    groups = {"actionable": [], "watch": [], "experimental": []}
+    groups = {"actionable": [], "watch": [], "experimental": [], "error": []}
     for res in results:
-        groups.setdefault(str(res.get("category") or "experimental"), []).append(build_summary_line(res))
+        groups.setdefault(str(res.get("category") or "experimental"), []).append(
+            build_summary_line(res)
+        )
 
     ordered_sections: list[str] = [f"<b>📊 SUMMARY REPORT</b> — {dt}", ""]
     sections = [
         ("actionable", "🟢 Actionable"),
         ("watch", "🟡 Watch"),
         ("experimental", "⚪ Experimental"),
+        ("error", "⚠️ Data unavailable"),
     ]
     for key, title in sections:
         lines = groups.get(key) or []
@@ -545,7 +687,12 @@ def format_compact_summary(results: list[dict[str, object]] | dict) -> str:
     grouped = defaultdict(list)
     for res in results:
         grouped[str(res.get("category") or "experimental")].append(build_summary_line(res))
-    for key, title in (("actionable", "🟢 Actionable"), ("watch", "🟡 Watch"), ("experimental", "⚪ Experimental")):
+    for key, title in (
+        ("actionable", "🟢 Actionable"),
+        ("watch", "🟡 Watch"),
+        ("experimental", "⚪ Experimental"),
+        ("error", "⚠️ Data unavailable"),
+    ):
         entries = grouped.get(key) or ["—"]
         lines.append(title)
         lines.extend(entries)
@@ -562,7 +709,7 @@ def render_compact_summary(results: list[dict[str, object]]) -> str:
 # ========= Subscriber targeting =========
 def _result_key(res: dict[str, object]) -> str:
     pair = str(res.get("pair") or res.get("name") or "")
-    return f"{pair}::{res.get('signal','')}::{res.get('category','')}"
+    return f"{pair}::{res.get('signal', '')}::{res.get('category', '')}"
 
 
 def _default_pair_set() -> set[str]:
@@ -669,6 +816,10 @@ def _evaluate_pairs(pairs: Iterable[str]) -> Dict[str, dict[str, object]]:
             "prob_sell": payload.get("prob_sell"),
             "category": payload.get("category"),
             "reason": payload.get("reason"),
+            "current_price": payload.get("current_price"),
+            "data_timestamp": payload.get("data_timestamp"),
+            "source": payload.get("source"),
+            "backtest": payload.get("backtest"),
             "summary_line": summary_line,
             "text": block,
         }
@@ -694,7 +845,9 @@ def _build_summary_from_results(
         category = str(result.get("category") or "experimental")
         if result.get("signal") == "ERROR":
             counts["errors"] += 1
-            highlights.append({"symbol": pair, "line": result.get("summary_line", ""), "category": "error"})
+            highlights.append(
+                {"symbol": pair, "line": result.get("summary_line", ""), "category": "error"}
+            )
             continue
         counts[category] = counts.get(category, 0) + 1
         ctx = result.get("ctx") or {}
@@ -704,10 +857,14 @@ def _build_summary_from_results(
         if signal not in signal_counts:
             signal_counts[signal] = 0
         signal_counts[signal] += 1
-        if signal in {"BUY", "SELL"}:
+        if signal in {"BUY", "SELL"} and category == "actionable":
             counts["emergencies_last_4h"] += 1
-        highlights.append({"symbol": pair, "line": result.get("summary_line", ""), "category": category})
-    counts["total"] = counts.get("actionable", 0) + counts.get("watch", 0) + counts.get("experimental", 0)
+        highlights.append(
+            {"symbol": pair, "line": result.get("summary_line", ""), "category": category}
+        )
+    counts["total"] = (
+        counts.get("actionable", 0) + counts.get("watch", 0) + counts.get("experimental", 0)
+    )
     counts.update(signal_counts)
     return {
         "generated_at": tehran_now(),
@@ -728,8 +885,12 @@ def run_summary_once(symbols: List[str]) -> dict:
 def _log_job_metrics(job: str, results: list[dict[str, object]], started_at: float) -> None:
     actionable = sum(1 for res in results if (res.get("ctx") or {}).get("category") == "actionable")
     watch = sum(1 for res in results if (res.get("ctx") or {}).get("category") == "watch")
-    experimental = sum(1 for res in results if (res.get("ctx") or {}).get("category") == "experimental")
-    confidences = [float(res.get("ctx", {}).get("max_prob", 0.0)) for res in results if res.get("ctx")]
+    experimental = sum(
+        1 for res in results if (res.get("ctx") or {}).get("category") == "experimental"
+    )
+    confidences = [
+        float(res.get("ctx", {}).get("max_prob", 0.0)) for res in results if res.get("ctx")
+    ]
     avg_conf = float(np.mean(confidences)) if confidences else 0.0
     market_context = None
     for res in results:
@@ -765,7 +926,60 @@ def _load_emergency_state(path: Path) -> dict:
 
 def _save_emergency_state(path: Path, state: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(state, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
+    path.write_text(
+        json.dumps(state, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8"
+    )
+
+
+def _persist_performance(results: Iterable[dict[str, object]]) -> None:
+    """Settle old events and record newly issued directional signals."""
+
+    events: list[dict[str, object]] = []
+    latest_prices: dict[str, float] = {}
+    for result in results:
+        context = result.get("ctx") if isinstance(result.get("ctx"), dict) else result
+        pair = str(context.get("pair") or result.get("pair") or "").upper()
+        price = float(context.get("current_price") or 0.0)
+        if pair and price > 0:
+            latest_prices[pair] = price
+        signal = str(context.get("signal") or "").upper().replace(" ", "_")
+        if signal not in {"BUY", "SELL"} or price <= 0:
+            continue
+        events.append(
+            {
+                "pair": pair,
+                "signal": signal,
+                "category": context.get("category") or "experimental",
+                "confidence": context.get("confidence") or 0,
+                "entry_price": price,
+                "data_timestamp": context.get("data_timestamp"),
+                "source": context.get("source") or "CryptoCompare",
+                "prob_buy": context.get("prob_buy"),
+                "prob_sell": context.get("prob_sell"),
+                "regime": context.get("regime"),
+                "reasons": context.get("reason") or [],
+            }
+        )
+
+    try:
+        settled = settle_due_signal_events(
+            latest_prices,
+            path=_subscriber_store_path(),
+        )
+        inserted = record_signal_events(
+            events,
+            path=_subscriber_store_path(),
+            model_version=MODEL_VERSION,
+            horizon_hours=RESULT_HORIZON_HOURS,
+        )
+        LOGGER.info(
+            "performance_ledger settled=%s inserted=%s candidates=%s",
+            len(settled),
+            inserted,
+            len(events),
+        )
+    except Exception:
+        LOGGER.exception("Failed to update signal performance ledger")
 
 
 # ========= Public orchestration =========
@@ -786,7 +1000,9 @@ def run(
         target_chat_ids=target_chat_ids,
     )
     if not targets:
-        raise RuntimeError("No Telegram chat IDs configured. Set TELEGRAM_CHAT_ID or add IDs to the subscriber database")
+        raise RuntimeError(
+            "No Telegram chat IDs configured. Set TELEGRAM_CHAT_ID or add IDs to the subscriber database"
+        )
 
     required_pairs = sorted({pair for pairs in targets.values() for pair in pairs})
     results_by_pair = _evaluate_pairs(required_pairs)
@@ -800,7 +1016,8 @@ def run(
         current = {
             key
             for key, res in results_by_key.items()
-            if res.get("signal") in {"BUY", "SELL"} and (res.get("ctx") or {}).get("category") == "actionable"
+            if res.get("signal") in {"BUY", "SELL"}
+            and (res.get("ctx") or {}).get("category") == "actionable"
         }
         new_keys = current - previous
         if persist_state:
@@ -811,7 +1028,9 @@ def run(
             return False
         messages_sent = False
         for chat_id, pairs in targets.items():
-            user_results = [results_by_pair[pair] for pair in sorted(pairs) if pair in results_by_pair]
+            user_results = [
+                results_by_pair[pair] for pair in sorted(pairs) if pair in results_by_pair
+            ]
             filtered = [res for res in user_results if _result_key(res) in new_keys]
             if not filtered:
                 continue
@@ -820,6 +1039,8 @@ def run(
                 continue
             broadcast(message, [chat_id], job=mode, events=filtered)
             messages_sent = True
+        if messages_sent:
+            _persist_performance(results_by_key[key] for key in new_keys)
         _log_job_metrics(mode, all_results, started_at)
         return messages_sent
 
@@ -833,6 +1054,8 @@ def run(
         message = format_summary_report(user_results)
         broadcast(message, [chat_id], job=mode, events=user_results)
         messages_sent = True
+    if messages_sent:
+        _persist_performance(all_results)
     _log_job_metrics(mode, all_results, started_at)
     return messages_sent
 
@@ -851,11 +1074,25 @@ def generate_snapshot_payload() -> dict:
         fallback_chat_id=str(_TELEGRAM_FALLBACK_CHAT) if _TELEGRAM_FALLBACK_CHAT else None,
         target_chat_ids=None,
     )
-    required_pairs = sorted({pair for pairs in targets.values() for pair in pairs}) or sorted(_default_pair_set())
+    required_pairs = sorted({pair for pairs in targets.values() for pair in pairs}) or sorted(
+        _default_pair_set()
+    )
     default_pairs = set(_default_pair_set())
     per_user_overrides = any(set(pairs) != default_pairs for pairs in targets.values())
     results_by_pair = _evaluate_pairs(required_pairs)
-    return _build_summary_from_results(results_by_pair, per_user_overrides=per_user_overrides)
+    payload = _build_summary_from_results(results_by_pair, per_user_overrides=per_user_overrides)
+    try:
+        payload["performance"] = signal_performance_summary(path=_subscriber_store_path())
+    except Exception:
+        LOGGER.exception("Failed to load signal performance summary")
+        payload["performance"] = {
+            "settled": 0,
+            "pending": 0,
+            "wins": 0,
+            "win_rate": None,
+            "avg_return": 0.0,
+        }
+    return payload
 
 
 def generate_on_demand_update(
@@ -878,14 +1115,19 @@ def generate_on_demand_update(
     summary_text = format_compact_summary(results)
     messages = [summary_text]
 
-    state_path = Path(emergency_state_path).expanduser() if emergency_state_path else _DEFAULT_EMERGENCY_STATE
+    state_path = (
+        Path(emergency_state_path).expanduser()
+        if emergency_state_path
+        else _DEFAULT_EMERGENCY_STATE
+    )
     state = _load_emergency_state(state_path)
     previous = set(state.get("active_signals", []))
     results_by_key = {_result_key(res): res for res in results}
     current = {
         key
         for key, res in results_by_key.items()
-        if res.get("signal") in {"BUY", "SELL"} and (res.get("ctx") or {}).get("category") == "actionable"
+        if res.get("signal") in {"BUY", "SELL"}
+        and (res.get("ctx") or {}).get("category") == "actionable"
     }
     new_keys = current - previous
     if new_keys:
@@ -899,15 +1141,28 @@ def generate_on_demand_update(
 def run_optimize() -> dict[str, Path]:
     def _fetch(symbol: str, pair: str, timeframe: str) -> pd.DataFrame:
         limit = 360 if timeframe == "1d" else 520
-        return fetch_cc(symbol, "USD", timeframe, limit=limit)
+        instrument = get_instrument_by_pair(pair)
+        quote = instrument.quote if instrument else "USD"
+        return fetch_cc(symbol, quote, timeframe, limit=limit)
 
     instruments = [get_instrument_by_pair(pair) for pair in sorted(_default_pair_set())]
-    pairs: list[tuple[str, str]] = []
+    results: dict[str, Path] = {}
     for inst in instruments:
         if not inst:
             continue
-        pairs.append((inst.symbol, inst.pair))
-    return regime_engine.run_optimize(pairs, _fetch)
+        params = load_model_params(inst.symbol, path=_subscriber_store_path())
+        if not params:
+            params = regime_engine.load_symbol_params(inst.symbol)
+        calibrated = regime_engine.rolling_backtest(
+            inst.symbol,
+            _fetch,
+            inst.pair,
+            params,
+        )
+        path = regime_engine.save_symbol_params(inst.symbol, calibrated)
+        save_model_params(inst.symbol, calibrated, path=_subscriber_store_path())
+        results[inst.symbol] = path
+    return results
 
 
 # ========= CLI =========
@@ -940,7 +1195,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 def main(argv: Sequence[str] | None = None) -> None:
     args = parse_args(argv)
     state_path = Path(args.emergency_state_path).expanduser() if args.emergency_state_path else None
-    run(args.mode, emergency_state_path=state_path, target_chat_ids=[args.chat_id] if args.chat_id else None)
+    run(
+        args.mode,
+        emergency_state_path=state_path,
+        target_chat_ids=[args.chat_id] if args.chat_id else None,
+    )
 
 
 if __name__ == "__main__":  # pragma: no cover - CLI entry point
