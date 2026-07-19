@@ -1,15 +1,12 @@
 import json
-import sys
 import tempfile
 import time
-from pathlib import Path
 import unittest
+from pathlib import Path
 from unittest import mock
 
-sys.path.append(str(Path(__file__).resolve().parents[1] / "src"))
-
-import signal_bot.services.symbol_resolver as symbol_resolver
-from signal_bot.services.symbol_resolver import resolve_instrument
+import src.signal_bot.services.symbol_resolver as symbol_resolver
+from src.signal_bot.services.symbol_resolver import resolve_instrument
 
 
 class SymbolResolverTests(unittest.TestCase):

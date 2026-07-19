@@ -1,5 +1,3 @@
-import json
-import os
 import os
 import unittest
 from types import SimpleNamespace
@@ -9,8 +7,7 @@ import numpy as np
 import pandas as pd
 
 import trigger_xrp_bot
-from signal_bot import regime_engine
-
+from src.signal_bot import regime_engine
 
 os.environ.setdefault("BOT_TOKEN", "test-token")
 os.environ.setdefault("TELEGRAM_BOT_TOKEN", "test-token")
@@ -68,10 +65,24 @@ class ProbabilisticEngineTests(unittest.TestCase):
                 "market_context": market_context,
             }
 
-        with mock.patch.object(trigger_xrp_bot, "fetch_market_context", return_value={"risk": "bear", "btc_24h": -4.0}), \
-            mock.patch.object(trigger_xrp_bot, "_evaluate_pair", side_effect=lambda pair, ctx: fake_eval(pair, pair[:-4], pair, market_context=ctx)), \
-            mock.patch.object(trigger_xrp_bot, "_normalise_pair", side_effect=lambda p: p), \
-            mock.patch.object(trigger_xrp_bot, "get_instrument_by_pair", side_effect=lambda p: SimpleNamespace(symbol=p[:-4], display_name=p[:-4], pair=p)):
+        with (
+            mock.patch.object(
+                trigger_xrp_bot,
+                "fetch_market_context",
+                return_value={"risk": "bear", "btc_24h": -4.0},
+            ),
+            mock.patch.object(
+                trigger_xrp_bot,
+                "_evaluate_pair",
+                side_effect=lambda pair, ctx: fake_eval(pair, pair[:-4], pair, market_context=ctx),
+            ),
+            mock.patch.object(trigger_xrp_bot, "_normalise_pair", side_effect=lambda p: p),
+            mock.patch.object(
+                trigger_xrp_bot,
+                "get_instrument_by_pair",
+                side_effect=lambda p: SimpleNamespace(symbol=p[:-4], display_name=p[:-4], pair=p),
+            ),
+        ):
             results = trigger_xrp_bot._evaluate_pairs(["AAAUSDT", "BBBUSD", "CCCUSDT"])
 
         self.assertGreaterEqual(len(results), trigger_xrp_bot.MIN_SIGNALS)
@@ -115,7 +126,7 @@ class ProbabilisticEngineTests(unittest.TestCase):
                 features={},
                 contributions={"ema_ribbon_slope": 0.3},
                 reasons=["EMA trend up"],
-                meta={}
+                meta={},
             ),
             "4h": regime_engine.TimeframeScore(
                 label="4h",
@@ -126,7 +137,7 @@ class ProbabilisticEngineTests(unittest.TestCase):
                 features={},
                 contributions={"macd_cross_score": -0.2},
                 reasons=["MACD momentum down"],
-                meta={}
+                meta={},
             ),
             "15m": regime_engine.TimeframeScore(
                 label="15m",
@@ -137,16 +148,20 @@ class ProbabilisticEngineTests(unittest.TestCase):
                 features={},
                 contributions={"rsi_norm": 0.05},
                 reasons=["RSI oversold"],
-                meta={}
+                meta={},
             ),
         }
 
         def fake_eval(df, label, params, alpha=2.0, cooldown_lookup=None):
             return scores[label]
 
-        with mock.patch.object(trigger_xrp_bot, "fetch_cc", side_effect=fake_fetch), \
-            mock.patch.object(regime_engine, "evaluate_timeframe", side_effect=fake_eval), \
-            mock.patch.object(regime_engine, "load_symbol_params", return_value=regime_engine.DEFAULT_PARAMS):
+        with (
+            mock.patch.object(trigger_xrp_bot, "fetch_cc", side_effect=fake_fetch),
+            mock.patch.object(regime_engine, "evaluate_timeframe", side_effect=fake_eval),
+            mock.patch.object(
+                regime_engine, "load_symbol_params", return_value=regime_engine.DEFAULT_PARAMS
+            ),
+        ):
             result = trigger_xrp_bot.evaluate_symbol(
                 "AAA", "AAA", "AAAUSDT", market_context={"risk": "neutral"}
             )
@@ -155,7 +170,9 @@ class ProbabilisticEngineTests(unittest.TestCase):
         self.assertIn("prob_sell", result)
         self.assertLess(result["confidence"], 90)
         self.assertGreaterEqual(result["confidence"], 60)
-        self.assertEqual(result["signal"], "BUY" if result["prob_buy"] >= result["prob_sell"] else "SELL")
+        self.assertEqual(
+            result["signal"], "BUY" if result["prob_buy"] >= result["prob_sell"] else "SELL"
+        )
 
     def test_env_overrides_work(self) -> None:
         trigger_xrp_bot.CONF_MIN = 0.8
@@ -170,6 +187,63 @@ class ProbabilisticEngineTests(unittest.TestCase):
         self.assertIn("actionable", cats)
         self.assertIn("watch", cats)
         self.assertIn("experimental", cats)
+
+    def test_balanced_probabilities_produce_no_action(self) -> None:
+        neutral_score = regime_engine.TimeframeScore(
+            label="1d",
+            raw_score=0.0,
+            prob_buy=0.5,
+            prob_sell=0.5,
+            regime="range",
+            features={},
+            contributions={},
+            reasons=[],
+            meta={"price": 100.0},
+        )
+
+        with (
+            mock.patch.object(
+                trigger_xrp_bot,
+                "_fetch_timeframe",
+                return_value=_build_frame(),
+            ),
+            mock.patch.object(
+                regime_engine,
+                "evaluate_timeframe",
+                side_effect=lambda df, label, params, **kwargs: regime_engine.TimeframeScore(
+                    **{**neutral_score.__dict__, "label": label}
+                ),
+            ),
+            mock.patch.object(trigger_xrp_bot, "load_model_params", return_value=None),
+            mock.patch.object(
+                regime_engine,
+                "load_symbol_params",
+                return_value=regime_engine.DEFAULT_PARAMS,
+            ),
+        ):
+            result = trigger_xrp_bot.evaluate_symbol(
+                "AAA", "AAA", "AAAUSDT", market_context={"risk": "neutral"}
+            )
+
+        self.assertEqual(result["signal"], "NO ACTION")
+        self.assertEqual(result["bias"], "BUY")
+        self.assertEqual(result["category"], "experimental")
+
+    def test_binance_fallback_is_used_without_cryptocompare_key(self) -> None:
+        expected = _build_frame()
+        expected.attrs["data_quality"] = {"source": "Binance"}
+        with (
+            mock.patch.object(trigger_xrp_bot, "CRYPTOCOMPARE_API_KEY", None),
+            mock.patch.object(
+                trigger_xrp_bot,
+                "_fetch_binance_ohlcv",
+                return_value=expected,
+            ) as fallback,
+        ):
+            result = trigger_xrp_bot.fetch_cc("BTC", "USDT", "15m", limit=80)
+
+        self.assertIs(result, expected)
+        fallback.assert_called_once_with("BTC", "USDT", "15m", 80)
 
 
 if __name__ == "__main__":  # pragma: no cover

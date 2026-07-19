@@ -2,9 +2,9 @@ import os
 import sqlite3
 import tempfile
 import unittest
-from unittest import mock
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 import subscriptions
 from subscriptions import (
@@ -14,8 +14,13 @@ from subscriptions import (
     get_subscriber,
     get_user_watchlist,
     list_recent_donations,
+    load_model_params,
+    record_signal_event,
     remove_from_watchlist,
     save_donation,
+    save_model_params,
+    settle_due_signal_events,
+    signal_performance_summary,
     upsert_subscriber,
 )
 
@@ -104,8 +109,9 @@ class SubscriptionTests(unittest.TestCase):
                 return None
             return 1
 
-        with mock.patch.object(subscriptions, "_USE_POSTGRES", True), mock.patch.object(
-            subscriptions, "_execute", side_effect=fake_execute
+        with (
+            mock.patch.object(subscriptions, "_USE_POSTGRES", True),
+            mock.patch.object(subscriptions, "_execute", side_effect=fake_execute),
         ):
             changed, entry = subscriptions._upsert_subscriber_with_conn(  # type: ignore[attr-defined]
                 object(),
@@ -135,8 +141,7 @@ class SubscriptionTests(unittest.TestCase):
         upsert_subscriber(1, phone_number="+111", path=self.db_path)
         with sqlite3.connect(self.db_path) as conn:
             indexes = {
-                row[1]: row
-                for row in conn.execute("PRAGMA index_list('subscribers')").fetchall()
+                row[1]: row for row in conn.execute("PRAGMA index_list('subscribers')").fetchall()
             }
             self.assertIn("idx_subscribers_phone_e164", indexes)
 
@@ -197,15 +202,13 @@ class SubscriptionTests(unittest.TestCase):
         self.assertTrue(removed)
         expected_defaults = [
             chunk.strip().upper()
-            for chunk in os.environ.get(
-                "DEFAULT_ASSETS", "XRPUSDT,BTCUSDT,ETHUSDT"
-            ).split(",")
+            for chunk in os.environ.get("DEFAULT_ASSETS", "XRPUSDT,BTCUSDT,ETHUSDT").split(",")
             if chunk.strip()
         ]
         self.assertEqual(get_user_watchlist(200, path=self.db_path), expected_defaults)
 
     def test_donation_persistence_and_totals(self):
-        save_donation(1, 100, "{\"payload\":1}", path=self.db_path)
+        save_donation(1, 100, '{"payload":1}', path=self.db_path)
         save_donation("1", 200, None, path=self.db_path)
 
         recent = list_recent_donations(path=self.db_path)
@@ -215,6 +218,43 @@ class SubscriptionTests(unittest.TestCase):
         totals = donation_totals(path=self.db_path)
         self.assertEqual(totals["count"], 2)
         self.assertEqual(totals["total"], 300)
+
+    def test_signal_event_is_idempotent_and_settles(self):
+        issued_at = datetime(2026, 7, 18, 12, 0, tzinfo=timezone.utc)
+        event = {
+            "pair": "BTCUSDT",
+            "signal": "BUY",
+            "category": "actionable",
+            "confidence": 75,
+            "entry_price": 100.0,
+            "data_timestamp": issued_at.isoformat(),
+            "source": "CryptoCompare",
+        }
+
+        self.assertTrue(record_signal_event(event, path=self.db_path, created_at=issued_at))
+        self.assertFalse(record_signal_event(event, path=self.db_path, created_at=issued_at))
+        self.assertEqual(signal_performance_summary(path=self.db_path)["pending"], 1)
+
+        outcomes = settle_due_signal_events(
+            {"BTCUSDT": 110.0},
+            path=self.db_path,
+            settled_at=issued_at + timedelta(hours=25),
+        )
+        self.assertEqual(len(outcomes), 1)
+        self.assertAlmostEqual(outcomes[0]["realized_return"], 0.1)
+        summary = signal_performance_summary(path=self.db_path)
+        self.assertEqual(summary["settled"], 1)
+        self.assertEqual(summary["wins"], 1)
+        self.assertEqual(summary["win_rate"], 1.0)
+
+    def test_model_params_roundtrip(self):
+        payload = {
+            "alpha": 2.0,
+            "calibration": {"BUY": 1.1, "SELL": 0.9},
+            "backtest": {"status": "complete", "sample_size": 40},
+        }
+        save_model_params("btc", payload, path=self.db_path)
+        self.assertEqual(load_model_params("BTC", path=self.db_path), payload)
 
 
 if __name__ == "__main__":

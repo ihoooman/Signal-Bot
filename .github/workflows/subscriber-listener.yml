@@ -6,7 +6,11 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write   # تا بتوانیم تغییرات subscribers.json/offset.json را پوش کنیم
+  contents: read
+
+concurrency:
+  group: signal-bot-production
+  cancel-in-progress: false
 
 jobs:
   run:
@@ -14,28 +18,18 @@ jobs:
     timeout-minutes: 3
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0   # تا بتوانیم diff و commit بسازیم
 
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          python-version: '3.13'
+          cache: 'pip'
 
       - run: pip install -r requirements.txt
 
       - name: Run listener to capture /start
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          DB_URL: ${{ secrets.DB_URL }}
+          TIMEZONE: 'Asia/Tehran'
+          ADMIN_CHAT_IDS: ${{ secrets.ADMIN_CHAT_IDS }}
         run: python -m src.signal_bot.ci_entry --mode prehandle
-
-      - name: Commit & push if changed
-        run: |
-          git config user.name  "xrpbot-bot"
-          git config user.email "actions@github.com"
-          if ! git diff --quiet -- subscribers.json offset.json; then
-            git add subscribers.json offset.json
-            git commit -m "update subscribers [skip ci]"
-            git push
-          else
-            echo "No subscriber changes."
-          fi

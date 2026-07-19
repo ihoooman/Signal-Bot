@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """Scheduling entry-point for periodic bot jobs."""
+
 from __future__ import annotations
 
 import logging
 import os
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 try:  # pragma: no cover - imported lazily in tests when available
     from apscheduler.schedulers.blocking import BlockingScheduler  # type: ignore[assignment]
     from apscheduler.triggers.cron import CronTrigger  # type: ignore[assignment]
+
     APS_AVAILABLE = True
     _USING_APS_STUB = False
 except ModuleNotFoundError:  # pragma: no cover - exercised in tests via monkeypatch
@@ -27,9 +30,8 @@ except ModuleNotFoundError:  # pragma: no cover - exercised in tests via monkeyp
             return str(self)
 
         def __str__(self) -> str:
-            return (
-                "CronTrigger(hour='{hour}', minute='{minute}', timezone='{tz}')"
-                .format(hour=self.hour, minute=self.minute, tz=self.timezone)
+            return "CronTrigger(hour='{hour}', minute='{minute}', timezone='{tz}')".format(
+                hour=self.hour, minute=self.minute, tz=self.timezone
             )
 
     class _StubJob:
@@ -65,10 +67,9 @@ except ModuleNotFoundError:  # pragma: no cover - exercised in tests via monkeyp
             for job in list(self._jobs):
                 job.func()
 
-from zoneinfo import ZoneInfo
 
-from trigger_xrp_bot import run as run_bot, _DEFAULT_EMERGENCY_STATE
-
+from trigger_xrp_bot import _DEFAULT_EMERGENCY_STATE, run_optimize
+from trigger_xrp_bot import run as run_bot
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 LOGGER = logging.getLogger(__name__)
@@ -110,6 +111,25 @@ def _emergency_interval() -> int:
     return value
 
 
+def _optimize_hour() -> int:
+    raw = os.getenv("OPTIMIZE_HOUR", "3").strip()
+    try:
+        hour = int(raw)
+    except ValueError as exc:
+        raise ValueError("OPTIMIZE_HOUR must be an integer") from exc
+    if hour < 0 or hour > 23:
+        raise ValueError("OPTIMIZE_HOUR must be between 0 and 23")
+    return hour
+
+
+def _timezone() -> ZoneInfo:
+    name = os.getenv("TIMEZONE", "Asia/Tehran")
+    try:
+        return ZoneInfo(name)
+    except Exception as exc:
+        raise ValueError(f"Invalid TIMEZONE: {name}") from exc
+
+
 def job_summary() -> None:
     LOGGER.info("Running scheduled 4-hour summary job")
     run_bot("summary", emergency_state_path=_state_path())
@@ -124,12 +144,18 @@ def job_emergency() -> None:
         LOGGER.info("No new emergency signals detected")
 
 
+def job_optimize() -> None:
+    LOGGER.info("Running daily walk-forward calibration")
+    results = run_optimize()
+    LOGGER.info("Updated calibrated parameters for %s symbols", len(results))
+
+
 def configure_jobs(scheduler: BlockingScheduler | None = None) -> BlockingScheduler:
     if not APS_AVAILABLE or BlockingScheduler is None or CronTrigger is None:
         raise RuntimeError("APScheduler is not available")
 
-    scheduler = scheduler or BlockingScheduler(timezone=ZoneInfo("Asia/Tehran"))
-    tz = ZoneInfo("Asia/Tehran")
+    tz = _timezone()
+    scheduler = scheduler or BlockingScheduler(timezone=tz)
 
     def _safe_remove(job_id: str) -> None:
         remover = getattr(scheduler, "remove_job", None)
@@ -158,6 +184,15 @@ def configure_jobs(scheduler: BlockingScheduler | None = None) -> BlockingSchedu
         replace_existing=True,
     )
 
+    _safe_remove("optimize")
+    scheduler.add_job(
+        job_optimize,
+        CronTrigger(hour=str(_optimize_hour()), minute=15, timezone=tz),
+        id="optimize",
+        max_instances=1,
+        replace_existing=True,
+    )
+
     return scheduler
 
 
@@ -171,9 +206,11 @@ def main() -> None:
 
     scheduler = configure_jobs()
     LOGGER.info(
-        "Scheduler started with Asia/Tehran timezone (summary=%s | emergency=every %sh)",
+        "Scheduler started (timezone=%s | summary=%s | emergency=every %sh | optimize=%02d:15)",
+        _timezone(),
         _summary_hours(),
         _emergency_interval(),
+        _optimize_hour(),
     )
     scheduler.start()
 

@@ -1,4 +1,5 @@
 """Utilities for resolving user-provided asset names into canonical trading pairs."""
+
 from __future__ import annotations
 
 import json
@@ -410,8 +411,7 @@ def _suggest_pairs(
 
     results.sort(key=lambda entry: (entry[0], entry[1]))
     return [
-        ResolutionCandidate(pair=pair, label=_format_label(pair, support))
-        for _, _, pair in results
+        ResolutionCandidate(pair=pair, label=_format_label(pair, support)) for _, _, pair in results
     ]
 
 

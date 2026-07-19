@@ -1,21 +1,24 @@
-# XRP Signal Bot
+# Signal Bot 2.1
 
-Automated crypto signal engine that analyses XRP, BTC, ETH, and SOL across daily and 4-hour candles and drops BUY / SELL alerts straight into Telegram.
+Automated crypto signal engine that analyses closed daily, 4-hour, and 15-minute candles and delivers calibrated BUY / SELL / NO ACTION decisions to Telegram.
 
 > Built for traders who want actionable signals, backtested context, and zero manual babysitting.
 
 ## What you get
-- Multi-timeframe RSI + MACD cross checks with divergence confirmation and support / resistance awareness.
-- Lightweight historical hit-rate calculation so every alert ships with probability and forward-return stats.
+- Multi-timeframe probabilistic ensemble using RSI, MACD, EMA, ADX, SuperTrend, VWAP, Bollinger, momentum, and volatility features.
+- Strict OHLCV validation: malformed, duplicate, stale, and still-open candles cannot produce trading signals.
+- No-lookahead walk-forward calibration with Brier score, expectancy, drawdown, and directional win rates.
+- A persistent signal ledger that settles issued ideas after the configured horizon and measures realised performance.
+- A first-class `NO ACTION` state when the directional edge is below the watch threshold.
 - HTML-formatted Telegram messages ready for public channels or private trading groups.
 - Utility scripts to capture `/start` subscribers and maintain offsets without ever touching the BotFather dashboard again.
 - First-class automation: cron friendly and bundled with GitHub Actions workflows for both signal runs and subscriber syncing.
 
 ## Stack
-- Python 3.10+
+- Python 3.13
 - pandas, numpy, requests, python-dotenv
 - Telegram Bot API
-- CryptoCompare OHLCV endpoints (API key optional but recommended for higher rate limits)
+- CryptoCompare OHLCV with public Binance Spot market-data fallback
 
 ## Quickstart
 ```bash
@@ -56,9 +59,13 @@ ALPHA_SIGMOID=2.0             # Logistic sharpness for probability mapping
 BEAR_SELL_BOOST=1.15          # Multiplier when global context is risk-off
 RISKON_BUY_BOOST=1.10         # Multiplier when global context is risk-on
 WATCH_BAND_LOW=0.55           # Lower bound for watchlist classification
+RESULT_HORIZON_HOURS=24       # Horizon used to settle issued signal outcomes
+OPTIMIZE_HOUR=3               # Daily walk-forward calibration hour (TIMEZONE)
 ```
 
-Actionable ideas require `CONF_MIN` (default 70%) and sit in the 🟢 section. Entries that clear `WATCH_BAND_LOW` but not `CONF_MIN` appear under 🟡 Watch, while the ⚪ Experimental bucket backfills until at least `MIN_SIGNALS` symbols are published. Summary/emergency runs log a JSON line per job with counts, average confidence, and the detected market regime for monitoring.
+Actionable ideas require `CONF_MIN` (default 70%) and sit in the 🟢 section. Entries that clear `WATCH_BAND_LOW` but not `CONF_MIN` appear under 🟡 Watch. Anything below `WATCH_BAND_LOW` is explicitly reported as `NO ACTION`; it is never promoted into an emergency signal. The Experimental bucket can still backfill a summary to `MIN_SIGNALS`, but those entries remain non-actionable.
+
+Every live data frame is sorted, deduplicated, checked for valid OHLC relationships, stripped of its open candle, and rejected when stale. Signal messages identify the actual market-data source and closed-candle timestamp. Once walk-forward calibration has completed, messages also include the historical calibration sample size.
 
 Tips:
 - Set `ENV_FILE` in the environment to point at a custom config file if you deploy outside the repo root.
@@ -136,10 +143,12 @@ python trigger_xrp_bot.py
 python trigger_xrp_bot.py --mode emergency
 ```
 Behaviour:
-- Aggregates fresh OHLCV candles from CryptoCompare for each tracked symbol.
-- Runs indicator logic, attaches win-rate estimates, and builds an HTML message block per asset.
-- Groups outputs into BUY / SELL / NO ACTION buckets for the 4-hour summary mode.
+- Aggregates validated, closed OHLCV candles from CryptoCompare or the Binance Spot fallback for each tracked symbol and quote currency.
+- Rejects stale or malformed feeds instead of converting data failures into weak signals.
+- Runs the ensemble, applies stored walk-forward calibration, and builds an HTML message block per asset.
+- Groups outputs into actionable, watch, experimental/NO ACTION, and data-unavailable buckets.
 - In `--mode emergency`, the bot checks conditions every 2 hours and emits a "🚨 EMERGENCY SIGNAL" message only when BUY or SELL criteria are satisfied.
+- Issued directional signals are stored idempotently in `signal_events`; due events are settled against the latest validated close during later runs.
 
 ## Automate it
 **Cron (self-hosted):**
@@ -148,31 +157,38 @@ Behaviour:
 ```
 
 **GitHub Actions:**
-- `.github/workflows/emergency.yml` runs every two hours (UTC) and performs a three-stage pipeline: `prehandle` polls pending Telegram updates for ~35s, `emergency` evaluates BUY / SELL triggers, and `snapshot` refreshes `data/last_summary.json` before committing it back to the repo.
-- `.github/workflows/summary.yml` runs at Tehran fixed slots (00/04/08/12/16/20, triggered 30 minutes after the UTC equivalent) and follows the same three steps but with the 4-hour summary run in the middle.
-- Both workflows can also be invoked manually via `workflow_dispatch` for smoke testing.
+- `.github/workflows/emergency.yml` runs every two hours and performs a three-stage pipeline: `prehandle`, `emergency`, and a database-backed `snapshot` refresh.
+- `.github/workflows/summary.yml` runs at Tehran fixed slots and follows the same pipeline for the scheduled summary.
+- `.github/workflows/subscriber-listener.yml` polls pending Telegram updates every five minutes and persists subscriber state in the configured database; it no longer commits runtime state into Git.
+- `.github/workflows/optimize.yml` runs the no-lookahead walk-forward calibration once per day and persists model parameters in the database.
+- `.github/workflows/ci.yml` runs Ruff, the test suite, and a dependency vulnerability audit on every pull request.
+- All production workflows share one concurrency group, preventing two Telegram pollers or broadcasters from running at the same time.
+- Every workflow can also be invoked manually with `workflow_dispatch` for smoke testing.
 
 Secrets to configure:
 - `BOT_TOKEN` (Telegram bot token)
 - `DB_URL` (PostgreSQL connection string such as `postgresql://user:pass@host/db?sslmode=require`; enables Neon or any external database)
 - `ADMIN_CHAT_IDS`, `DONATION_TIERS`, and `TIMEZONE` override defaults if needed.
-- `GITHUB_TOKEN` is supplied automatically by Actions and is used to push the refreshed snapshot.
 - Optional: `TELEGRAM_CHAT_ID` and `CRYPTOCOMPARE_API_KEY` remain supported for fallback broadcasts and higher API rate limits.
 
-`python -m src.signal_bot.ci_entry --mode <stage>` is the single entry point each job calls, so you can reproduce the GitHub Actions behaviour locally (`prehandle`, `emergency`, `summary`, `snapshot`).
+`python -m src.signal_bot.ci_entry --mode <stage>` is the single entry point each job calls, so you can reproduce the GitHub Actions behaviour locally (`prehandle`, `emergency`, `summary`, `snapshot`, `optimize`).
 
 > **Worker mode:** When you run a dedicated poller (for example a Render Worker) keep the process scale at 1 and disable the `prehandle` stage in GitHub Actions. Only one consumer should call `getUpdates` at a time to avoid duplicate prompts.
 
-If APScheduler is unavailable in your environment, `schedule_jobs.py` will log a warning and exit so you can fall back to an external cron or workflow runner without the bot crashing.
+`run.py` requires APScheduler and fails visibly if its production scheduler cannot start. The standalone `schedule_jobs.py` command still reports a clear warning when the optional scheduler import is unavailable.
 
-The bundled `run.py` daemon now launches three background schedulers: a 4-hour summary sweep, a 2-hour emergency sweep, and a once-per-day optimize run (`python -m src.signal_bot.ci_entry --mode optimize`) on the Asia/Tehran clock so rolling backtests keep symbol parameters tuned automatically.
+The bundled `run.py` daemon uses one APScheduler instance for summary, emergency, and daily calibration jobs. Scheduler exceptions are logged instead of silently discarded, and shutdown is graceful.
+
+> Choose either the always-on `run.py` deployment or scheduled production workflows. Do not enable both against the same bot token.
 
 ## Repository layout
 - `trigger_xrp_bot.py` — signal engine and Telegram broadcaster.
+- `src/signal_bot/data_quality.py` — closed-candle, freshness, schema, and OHLC validation.
+- `src/signal_bot/regime_engine.py` — ensemble features and no-lookahead walk-forward calibration.
 - `listen_start.py`, `listen_updates.py` — helper scripts for capturing subscribers.
 - `send_test.py` — quick health-check for bot credentials.
 - `subscribers.sqlite3`, `data/offset.txt` — runtime data stores (excluded from git).
-- `requirements.txt` — Python dependencies.
+- `requirements.txt`, `requirements-dev.txt` — production and validation dependencies.
 - `.github/workflows/` — ready-to-use automation pipelines.
 - `.env.example` — starter template for configuration.
 
@@ -194,10 +210,17 @@ Render injects the `PORT` variable at runtime; `health.py` binds to it so Render
 - Rotate your Telegram bot token if it ever leaks.
 - Use a dedicated CryptoCompare key so you can monitor usage and revoke access without downtime.
 - When running on shared infrastructure, set `SUBSCRIBERS_DB_PATH` to a protected directory with restricted permissions.
+- Use `DB_URL` in GitHub Actions or other ephemeral environments. Without persistent storage, subscriber, model-calibration, and signal-performance state will not survive the job.
 
 > **Security note:** If the bot token ever leaks, immediately rotate it via **@BotFather** and update the `BOT_TOKEN` environment variable on Render (or any other deployment target) before re-deploying.
 
 ## Contributing
-Interested in sharpening the signal logic, adding tickers, or wiring up alternative data providers? Open an issue or submit a pull request. Please run `python -m compileall .` (or your preferred checks) before sending a patch.
+Interested in sharpening the signal logic, adding tickers, or wiring up alternative data providers? Open an issue or submit a pull request. Before sending a patch run:
+
+```bash
+ruff check .
+pytest -q
+pip-audit -r requirements.txt
+```
 
 Happy trading!

@@ -1,14 +1,15 @@
-
 """Utilities for loading and managing Telegram subscribers."""
+
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
 import re
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Tuple
 from urllib.parse import urlparse
@@ -215,7 +216,9 @@ def _connect(path: Path | None = None) -> Iterator[Any]:
     global _PG_POOL, _PG_SCHEMA_READY, _POSTGRES_MIGRATED, _POSTGRES_BOOL_MIGRATED, _BACKEND_LOGGED
 
     if _USE_POSTGRES:
-        if SimpleConnectionPool is None or psycopg2 is None or pg_extras is None:  # pragma: no cover
+        if (
+            SimpleConnectionPool is None or psycopg2 is None or pg_extras is None
+        ):  # pragma: no cover
             raise RuntimeError("psycopg2 is required when DB_URL is set")
         if _PG_POOL is None:
             max_conn = max(4, int(os.getenv("DB_POOL_MAX", "10")))
@@ -327,9 +330,56 @@ def _ensure_schema_sqlite(conn: sqlite3.Connection) -> None:
         )
         """
     )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS signal_events (
+            event_id TEXT PRIMARY KEY,
+            pair TEXT NOT NULL,
+            signal TEXT NOT NULL,
+            category TEXT NOT NULL,
+            confidence REAL NOT NULL,
+            entry_price REAL NOT NULL,
+            data_timestamp TEXT NOT NULL,
+            source TEXT NOT NULL,
+            model_version TEXT NOT NULL,
+            horizon_hours INTEGER NOT NULL,
+            due_at TEXT NOT NULL,
+            exit_price REAL,
+            realized_return REAL,
+            is_win INTEGER,
+            status TEXT NOT NULL DEFAULT 'pending',
+            payload TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            settled_at TEXT
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_signal_events_pending
+        ON signal_events(status, due_at)
+        """
+    )
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_signal_events_pair_time
+        ON signal_events(pair, data_timestamp)
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS model_params (
+            symbol TEXT PRIMARY KEY,
+            params TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
 
     info_rows = conn.execute("PRAGMA table_info('subscribers')").fetchall()
-    existing_columns = {row["name"] if isinstance(row, sqlite3.Row) else row[1] for row in info_rows}
+    existing_columns = {
+        row["name"] if isinstance(row, sqlite3.Row) else row[1] for row in info_rows
+    }
 
     if "tg_user_id" in existing_columns and "chat_id" not in existing_columns:
         LOGGER.warning("Renaming column tg_user_id to chat_id (SQLite)")
@@ -425,6 +475,43 @@ def _ensure_schema_postgres(conn: Any) -> None:
             scope TEXT PRIMARY KEY,
             payload JSONB NOT NULL,
             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS signal_events (
+            event_id TEXT PRIMARY KEY,
+            pair TEXT NOT NULL,
+            signal TEXT NOT NULL,
+            category TEXT NOT NULL,
+            confidence DOUBLE PRECISION NOT NULL,
+            entry_price DOUBLE PRECISION NOT NULL,
+            data_timestamp TIMESTAMPTZ NOT NULL,
+            source TEXT NOT NULL,
+            model_version TEXT NOT NULL,
+            horizon_hours INTEGER NOT NULL,
+            due_at TIMESTAMPTZ NOT NULL,
+            exit_price DOUBLE PRECISION,
+            realized_return DOUBLE PRECISION,
+            is_win BOOLEAN,
+            status TEXT NOT NULL DEFAULT 'pending',
+            payload JSONB NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            settled_at TIMESTAMPTZ
+        )
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_signal_events_pending
+        ON signal_events(status, due_at)
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_signal_events_pair_time
+        ON signal_events(pair, data_timestamp)
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS model_params (
+            symbol TEXT PRIMARY KEY,
+            params JSONB NOT NULL,
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         )
         """,
     ]
@@ -526,56 +613,14 @@ def _migrate_postgres_boolean_columns(conn: Any) -> None:
     LOGGER.info("Migrated boolean columns in subscribers table")
 
 
-def _postgres_column_type(conn: Any, column: str) -> str | None:
-    query = """
-        SELECT data_type
-        FROM information_schema.columns
-        WHERE table_schema = current_schema()
-          AND table_name = 'subscribers'
-          AND column_name = %s
-    """
-    with conn.cursor() as cur:
-        cur.execute(query, (column,))
-        row = cur.fetchone()
-    if not row:
-        return None
-    value = row[0]
-    if isinstance(value, str):
-        return value.lower()
-    return None
-
-
-def _migrate_postgres_boolean_columns(conn: Any) -> None:
-    columns = ("is_subscribed", "awaiting_contact")
-    needs_migration = []
-    for column in columns:
-        column_type = _postgres_column_type(conn, column)
-        if column_type and column_type not in {"boolean", "bool"}:
-            needs_migration.append(column)
-    if not needs_migration:
-        return
-
-    statements = [
-        f"""
-        ALTER TABLE subscribers
-        ALTER COLUMN {column} TYPE BOOLEAN
-        USING (
-            CASE
-                WHEN {column} IN (1, '1', TRUE, 't') THEN TRUE
-                ELSE FALSE
-            END
-        )
-        """
-        for column in needs_migration
-    ]
-
-    with conn.cursor() as cur:
-        for stmt in statements:
-            cur.execute(stmt)
-    LOGGER.info("Migrated boolean columns in subscribers table")
-
-
-def _execute(conn: Any, query: str, params: Tuple[Any, ...] = (), *, fetchone: bool = False, fetchall: bool = False):
+def _execute(
+    conn: Any,
+    query: str,
+    params: Tuple[Any, ...] = (),
+    *,
+    fetchone: bool = False,
+    fetchall: bool = False,
+):
     statement = _sql(query)
     if _USE_POSTGRES:
         with conn.cursor(cursor_factory=pg_extras.RealDictCursor) as cur:
@@ -670,7 +715,9 @@ def _upsert_subscriber_with_conn(
         awaiting_coerced = None
     else:
         awaiting_coerced = _coerce_boolish(awaiting_contact, allow_none=True)
-    prompted_value = _normalise_timestamp(contact_prompted_at) if contact_prompted_at is not _UNSET else None
+    prompted_value = (
+        _normalise_timestamp(contact_prompted_at) if contact_prompted_at is not _UNSET else None
+    )
     phone_for_log = phone_normalised or (row["phone_e164"] if row else "") or ""
     awaiting_for_log = (
         awaiting_coerced
@@ -927,7 +974,9 @@ def get_user_watchlist(chat_id: int | str, *, path: Path | None = None) -> List[
     return defaults if defaults else []
 
 
-def remove_from_watchlist(chat_id: int | str, symbol_pair: str, *, path: Path | None = None) -> bool:
+def remove_from_watchlist(
+    chat_id: int | str, symbol_pair: str, *, path: Path | None = None
+) -> bool:
     """Remove ``symbol_pair`` from the watchlist for ``chat_id``."""
 
     chat_id_str = str(chat_id).strip()
@@ -977,9 +1026,7 @@ def save_donation(
         )
 
 
-def list_recent_donations(
-    *, limit: int = 20, path: Path | None = None
-) -> List[Dict[str, Any]]:
+def list_recent_donations(*, limit: int = 20, path: Path | None = None) -> List[Dict[str, Any]]:
     """Return the most recent donation entries (newest first)."""
 
     limit = max(1, int(limit))
@@ -1065,6 +1112,261 @@ def save_summary(payload: dict, *, scope: str = "global", path: Path | None = No
             (scope, json_payload, timestamp),
         )
         LOGGER.info("Saved summary scope=%s", scope)
+
+
+def _signal_event_id(event: dict[str, Any], model_version: str) -> str:
+    identity = "|".join(
+        [
+            str(event.get("pair") or "").upper(),
+            str(event.get("signal") or "").upper(),
+            str(event.get("category") or ""),
+            str(event.get("data_timestamp") or ""),
+            model_version,
+        ]
+    )
+    return hashlib.sha256(identity.encode("utf-8")).hexdigest()
+
+
+def record_signal_event(
+    event: dict[str, Any],
+    *,
+    path: Path | None = None,
+    model_version: str = "2.1",
+    horizon_hours: int = 24,
+    created_at: datetime | None = None,
+) -> bool:
+    """Persist one issued BUY/SELL event idempotently for later settlement."""
+
+    if not isinstance(event, dict):
+        raise ValueError("event must be a dict")
+    pair = str(event.get("pair") or "").strip().upper()
+    signal = str(event.get("signal") or "").strip().upper().replace(" ", "_")
+    category = str(event.get("category") or "experimental").strip().lower()
+    if not pair or signal not in {"BUY", "SELL"}:
+        return False
+
+    entry_price = float(event.get("entry_price") or 0.0)
+    if entry_price <= 0:
+        return False
+    confidence = float(event.get("confidence") or 0.0)
+    source = str(event.get("source") or "CryptoCompare")
+    now = created_at or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    now = now.astimezone(timezone.utc)
+    data_timestamp = _normalise_timestamp(event.get("data_timestamp")) or now.isoformat()
+    horizon = max(1, int(horizon_hours))
+    due_at = (now + timedelta(hours=horizon)).isoformat()
+    event_id = _signal_event_id(
+        {
+            **event,
+            "pair": pair,
+            "signal": signal,
+            "category": category,
+            "data_timestamp": data_timestamp,
+        },
+        model_version,
+    )
+    json_payload: Any
+    if _USE_POSTGRES:
+        json_payload = pg_extras.Json(event)  # type: ignore[union-attr]
+    else:
+        json_payload = json.dumps(event, ensure_ascii=False, default=str)
+
+    with _connect(path) as conn:
+        inserted = _execute(
+            conn,
+            """
+            INSERT INTO signal_events (
+                event_id, pair, signal, category, confidence, entry_price,
+                data_timestamp, source, model_version, horizon_hours, due_at,
+                status, payload, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+            ON CONFLICT (event_id) DO NOTHING
+            """,
+            (
+                event_id,
+                pair,
+                signal,
+                category,
+                confidence,
+                entry_price,
+                data_timestamp,
+                source,
+                model_version,
+                horizon,
+                due_at,
+                json_payload,
+                now.isoformat(),
+            ),
+        )
+    return bool(inserted)
+
+
+def record_signal_events(
+    events: List[dict[str, Any]],
+    *,
+    path: Path | None = None,
+    model_version: str = "2.1",
+    horizon_hours: int = 24,
+) -> int:
+    inserted = 0
+    for event in events:
+        if record_signal_event(
+            event,
+            path=path,
+            model_version=model_version,
+            horizon_hours=horizon_hours,
+        ):
+            inserted += 1
+    return inserted
+
+
+def settle_due_signal_events(
+    latest_prices: Dict[str, float],
+    *,
+    path: Path | None = None,
+    settled_at: datetime | None = None,
+) -> List[dict[str, Any]]:
+    """Settle due events using the latest validated close for each pair."""
+
+    now = settled_at or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    now = now.astimezone(timezone.utc)
+    price_map = {
+        str(pair).upper(): float(price) for pair, price in latest_prices.items() if float(price) > 0
+    }
+    settled: List[dict[str, Any]] = []
+    with _connect(path) as conn:
+        rows = _execute(
+            conn,
+            """
+            SELECT event_id, pair, signal, entry_price
+            FROM signal_events
+            WHERE status = 'pending' AND due_at <= ?
+            ORDER BY due_at
+            """,
+            (now.isoformat(),),
+            fetchall=True,
+        )
+        for row in rows or []:
+            pair = str(row["pair"]).upper()
+            exit_price = price_map.get(pair)
+            if exit_price is None:
+                continue
+            entry_price = float(row["entry_price"])
+            raw_return = (exit_price - entry_price) / entry_price
+            signal = str(row["signal"]).upper()
+            realized_return = raw_return if signal == "BUY" else -raw_return
+            is_win = realized_return > 0
+            _execute(
+                conn,
+                """
+                UPDATE signal_events
+                SET exit_price = ?, realized_return = ?, is_win = ?,
+                    status = 'settled', settled_at = ?
+                WHERE event_id = ? AND status = 'pending'
+                """,
+                (
+                    exit_price,
+                    realized_return,
+                    bool(is_win) if _USE_POSTGRES else int(is_win),
+                    now.isoformat(),
+                    row["event_id"],
+                ),
+            )
+            settled.append(
+                {
+                    "event_id": row["event_id"],
+                    "pair": pair,
+                    "signal": signal,
+                    "entry_price": entry_price,
+                    "exit_price": exit_price,
+                    "realized_return": realized_return,
+                    "is_win": is_win,
+                }
+            )
+    return settled
+
+
+def signal_performance_summary(*, path: Path | None = None) -> dict[str, Any]:
+    with _connect(path) as conn:
+        settled = _execute(
+            conn,
+            """
+            SELECT
+                COUNT(1) AS total,
+                COALESCE(SUM(CASE WHEN is_win THEN 1 ELSE 0 END), 0) AS wins,
+                COALESCE(AVG(realized_return), 0) AS avg_return
+            FROM signal_events
+            WHERE status = 'settled'
+            """,
+            fetchone=True,
+        )
+        pending = _execute(
+            conn,
+            "SELECT COUNT(1) AS total FROM signal_events WHERE status = 'pending'",
+            fetchone=True,
+        )
+    total = int(settled["total"]) if settled else 0
+    wins = int(settled["wins"]) if settled else 0
+    return {
+        "settled": total,
+        "pending": int(pending["total"]) if pending else 0,
+        "wins": wins,
+        "win_rate": (wins / total) if total else None,
+        "avg_return": float(settled["avg_return"]) if settled else 0.0,
+    }
+
+
+def load_model_params(symbol: str, *, path: Path | None = None) -> dict[str, Any] | None:
+    symbol_key = str(symbol or "").strip().upper()
+    if not symbol_key:
+        return None
+    with _connect(path) as conn:
+        row = _execute(
+            conn,
+            "SELECT params FROM model_params WHERE symbol = ?",
+            (symbol_key,),
+            fetchone=True,
+        )
+    if not row:
+        return None
+    payload = row["params"]
+    if isinstance(payload, (bytes, bytearray)):
+        payload = payload.decode("utf-8")
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload)
+        except json.JSONDecodeError:
+            return None
+    return payload if isinstance(payload, dict) else None
+
+
+def save_model_params(symbol: str, params: dict[str, Any], *, path: Path | None = None) -> None:
+    symbol_key = str(symbol or "").strip().upper()
+    if not symbol_key:
+        raise ValueError("symbol is required")
+    if not isinstance(params, dict):
+        raise ValueError("params must be a dict")
+    payload: Any
+    if _USE_POSTGRES:
+        payload = pg_extras.Json(params)  # type: ignore[union-attr]
+    else:
+        payload = json.dumps(params, ensure_ascii=False)
+    with _connect(path) as conn:
+        _execute(
+            conn,
+            """
+            INSERT INTO model_params (symbol, params, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT (symbol) DO UPDATE
+            SET params = EXCLUDED.params,
+                updated_at = EXCLUDED.updated_at
+            """,
+            (symbol_key, payload, _now_iso()),
+        )
 
 
 def ensure_database_ready(*, path: Path | None = None) -> None:
@@ -1195,7 +1497,13 @@ def _migrate_legacy_sources(conn: Any) -> None:
             VALUES (?, ?, ?, ?, ?)
             ON CONFLICT (id) DO NOTHING
             """,
-            (row["id"], row["user_id"], row["stars_amount"], row["payload_json"], row["created_at"]),
+            (
+                row["id"],
+                row["user_id"],
+                row["stars_amount"],
+                row["payload_json"],
+                row["created_at"],
+            ),
         )
 
     json_rows = _legacy_json_subscribers()
@@ -1219,7 +1527,11 @@ def _migrate_legacy_sources(conn: Any) -> None:
     summary_payload = _legacy_snapshot_payload()
     if summary_payload:
         migrated = True
-        json_payload = pg_extras.Json(summary_payload) if pg_extras else json.dumps(summary_payload, ensure_ascii=False)
+        json_payload = (
+            pg_extras.Json(summary_payload)
+            if pg_extras
+            else json.dumps(summary_payload, ensure_ascii=False)
+        )
         _execute(
             conn,
             """

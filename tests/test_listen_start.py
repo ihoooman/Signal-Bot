@@ -1,5 +1,4 @@
 import asyncio
-import json
 import os
 import sys
 import tempfile
@@ -125,8 +124,10 @@ class AddAssetFlowTests(unittest.TestCase):
 
     def test_handle_add_asset_text_adds_pair_and_clears_state(self):
         state = {"conversations": {"1": {"state": "await_symbol"}}}
-        with mock.patch.object(listen_start, "send_telegram") as mock_send, \
-            mock.patch.object(listen_start, "send_menu") as mock_menu:
+        with (
+            mock.patch.object(listen_start, "send_telegram") as mock_send,
+            mock.patch.object(listen_start, "send_menu") as mock_menu,
+        ):
             changed = listen_start.handle_add_asset_text(state, "1", "sol")
 
         self.assertTrue(changed)
@@ -138,8 +139,10 @@ class AddAssetFlowTests(unittest.TestCase):
 
     def test_handle_add_asset_text_uses_exchange_lookup_for_aliases(self):
         state = {"conversations": {"1": {"state": "await_symbol"}}}
-        with mock.patch.object(listen_start, "send_telegram") as mock_send, \
-            mock.patch.object(listen_start, "send_menu") as mock_menu:
+        with (
+            mock.patch.object(listen_start, "send_telegram") as mock_send,
+            mock.patch.object(listen_start, "send_menu") as mock_menu,
+        ):
             changed = listen_start.handle_add_asset_text(state, "1", "binance")
 
         self.assertTrue(changed)
@@ -152,8 +155,10 @@ class AddAssetFlowTests(unittest.TestCase):
     def test_handle_add_asset_text_does_not_duplicate_pairs(self):
         subscriptions.add_to_watchlist("1", "SOLUSDT", path=self.subs_path)
         state = {"conversations": {"1": {"state": "await_symbol"}}}
-        with mock.patch.object(listen_start, "send_telegram") as mock_send, \
-            mock.patch.object(listen_start, "send_menu") as mock_menu:
+        with (
+            mock.patch.object(listen_start, "send_telegram") as mock_send,
+            mock.patch.object(listen_start, "send_menu") as mock_menu,
+        ):
             changed = listen_start.handle_add_asset_text(state, "1", "sol")
 
         self.assertTrue(changed)
@@ -164,8 +169,10 @@ class AddAssetFlowTests(unittest.TestCase):
 
     def test_handle_add_asset_pick_uses_candidates(self):
         state = {"conversations": {"1": {"state": "await_pick", "candidates": ["BTCUSDT"]}}}
-        with mock.patch.object(listen_start, "send_telegram") as mock_send, \
-            mock.patch.object(listen_start, "send_menu") as mock_menu:
+        with (
+            mock.patch.object(listen_start, "send_telegram") as mock_send,
+            mock.patch.object(listen_start, "send_menu") as mock_menu,
+        ):
             changed = listen_start.handle_add_asset_pick(state, "1", "BTCUSDT")
 
         self.assertTrue(changed)
@@ -182,9 +189,13 @@ class AddAssetFlowTests(unittest.TestCase):
 
         mock_response = mock.Mock()
         mock_response.raise_for_status = mock.Mock()
-        with mock.patch.object(listen_start.requests, "post", return_value=mock_response) as mock_post, \
-            mock.patch.object(listen_start, "send_telegram") as mock_send, \
-            mock.patch.object(listen_start, "send_menu") as mock_menu:
+        with (
+            mock.patch.object(
+                listen_start.requests, "post", return_value=mock_response
+            ) as mock_post,
+            mock.patch.object(listen_start, "send_telegram") as mock_send,
+            mock.patch.object(listen_start, "send_menu") as mock_menu,
+        ):
             changed = listen_start.handle_remove_asset_start(state, "1")
             self.assertTrue(changed)
             self.assertEqual(state["conversations"]["1"]["state"], "await_remove_pick")
@@ -203,9 +214,10 @@ class AddAssetFlowTests(unittest.TestCase):
     def test_handle_get_updates_now_triggers_live_summary(self):
         listen_start.upsert_subscriber(42, phone_number="+100", path=self.subs_path)
         summary = self._sample_summary()
-        with mock.patch.object(
-            listen_start, "run_summary_once", return_value=summary
-        ) as mock_run, mock.patch.object(listen_start, "send_telegram") as mock_send:
+        with (
+            mock.patch.object(listen_start, "run_summary_once", return_value=summary) as mock_run,
+            mock.patch.object(listen_start, "send_telegram") as mock_send,
+        ):
             listen_start.handle_get_updates_now(42)
 
         mock_run.assert_called_once()
@@ -216,9 +228,10 @@ class AddAssetFlowTests(unittest.TestCase):
     def test_get_uses_live_compute_when_no_snapshot(self):
         listen_start.upsert_subscriber(99, phone_number="+101", path=self.subs_path)
         summary = self._sample_summary()
-        with mock.patch.object(
-            listen_start, "run_summary_once", return_value=summary
-        ) as mock_run, mock.patch.object(listen_start, "send_telegram") as mock_send:
+        with (
+            mock.patch.object(listen_start, "run_summary_once", return_value=summary) as mock_run,
+            mock.patch.object(listen_start, "send_telegram") as mock_send,
+        ):
             result = listen_start.send_summary_for_chat(99)
 
         mock_run.assert_called_once()
@@ -229,9 +242,11 @@ class AddAssetFlowTests(unittest.TestCase):
     def test_get_uses_snapshot_when_fresh(self):
         payload = self._sample_summary()
         listen_start._save_snapshot(payload)
-        with mock.patch.object(listen_start, "_snapshot_is_fresh", return_value=True), \
-            mock.patch.object(listen_start, "run_summary_once") as mock_run, \
-            mock.patch.object(listen_start, "send_telegram") as mock_send:
+        with (
+            mock.patch.object(listen_start, "_snapshot_is_fresh", return_value=True),
+            mock.patch.object(listen_start, "run_summary_once") as mock_run,
+            mock.patch.object(listen_start, "send_telegram") as mock_send,
+        ):
             result = listen_start.send_summary_for_chat(123)
 
         mock_run.assert_not_called()
@@ -261,11 +276,14 @@ class AddAssetFlowTests(unittest.TestCase):
 
         listen_start.upsert_subscriber(123, phone_number="+100", path=self.subs_path)
 
-        with mock.patch.object(
-            listen_start,
-            "_run_bot_get_updates",
-            return_value=[FakeUpdate(update_payload)],
-        ), mock.patch.object(listen_start, "send_summary_for_chat") as mock_summary:
+        with (
+            mock.patch.object(
+                listen_start,
+                "_run_bot_get_updates",
+                return_value=[FakeUpdate(update_payload)],
+            ),
+            mock.patch.object(listen_start, "send_summary_for_chat") as mock_summary,
+        ):
             listen_start.process_updates(duration_seconds=0, poll_timeout=0)
 
         mock_summary.assert_called_once_with(123)
@@ -286,15 +304,18 @@ class AddAssetFlowTests(unittest.TestCase):
 
         listen_start.upsert_subscriber(321, phone_number="+100", path=self.subs_path)
 
-        with mock.patch.object(
-            listen_start,
-            "_run_bot_get_updates",
-            return_value=[FakeUpdate(update_payload)],
-        ), mock.patch.object(
-            listen_start,
-            "handle_donate_stars_start",
-            return_value=True,
-        ) as mock_donate:
+        with (
+            mock.patch.object(
+                listen_start,
+                "_run_bot_get_updates",
+                return_value=[FakeUpdate(update_payload)],
+            ),
+            mock.patch.object(
+                listen_start,
+                "handle_donate_stars_start",
+                return_value=True,
+            ) as mock_donate,
+        ):
             listen_start.process_updates(duration_seconds=0, poll_timeout=0)
 
         mock_donate.assert_called_once()
@@ -312,11 +333,14 @@ class AddAssetFlowTests(unittest.TestCase):
             "message": {"message_id": 3, "chat": {"id": 555}, "text": "/help"},
         }
 
-        with mock.patch.object(
-            listen_start,
-            "_run_bot_get_updates",
-            return_value=[FakeUpdate(update_payload)],
-        ), mock.patch.object(listen_start, "send_telegram") as mock_send:
+        with (
+            mock.patch.object(
+                listen_start,
+                "_run_bot_get_updates",
+                return_value=[FakeUpdate(update_payload)],
+            ),
+            mock.patch.object(listen_start, "send_telegram") as mock_send,
+        ):
             listen_start.process_updates(duration_seconds=0, poll_timeout=0)
 
         mock_send.assert_called_once()
@@ -345,9 +369,11 @@ class AddAssetFlowTests(unittest.TestCase):
         def fake_get_updates(offset, timeout):
             return batches.pop(0) if batches else []
 
-        with mock.patch.object(listen_start, "_run_bot_get_updates", side_effect=fake_get_updates), \
-            mock.patch.object(listen_start, "send_start_prompt") as mock_prompt, \
-            mock.patch.object(listen_start, "send_telegram") as mock_send:
+        with (
+            mock.patch.object(listen_start, "_run_bot_get_updates", side_effect=fake_get_updates),
+            mock.patch.object(listen_start, "send_start_prompt") as mock_prompt,
+            mock.patch.object(listen_start, "send_telegram") as mock_send,
+        ):
             listen_start.process_updates(duration_seconds=0.2, poll_timeout=0)
 
         self.assertEqual(mock_prompt.call_count, 1)
@@ -357,8 +383,12 @@ class AddAssetFlowTests(unittest.TestCase):
         state = {"conversations": {}, "pending_invoices": {}}
         invoice_response = mock.Mock()
         invoice_response.raise_for_status = mock.Mock()
-        with mock.patch.object(listen_start.requests, "post", return_value=invoice_response) as mock_post, \
-            mock.patch.object(listen_start, "send_telegram") as mock_send:
+        with (
+            mock.patch.object(
+                listen_start.requests, "post", return_value=invoice_response
+            ) as mock_post,
+            mock.patch.object(listen_start, "send_telegram") as mock_send,
+        ):
             success = listen_start.handle_donate_tier(state, "123", 100)
 
         self.assertTrue(success)
@@ -396,8 +426,10 @@ class AddAssetFlowTests(unittest.TestCase):
             "telegram_payment_charge_id": "charge-xyz",
             "provider_payment_charge_id": "provider-abc",
         }
-        with mock.patch.object(listen_start, "save_donation") as mock_save, \
-            mock.patch.object(listen_start, "send_telegram") as mock_send:
+        with (
+            mock.patch.object(listen_start, "save_donation") as mock_save,
+            mock.patch.object(listen_start, "send_telegram") as mock_send,
+        ):
             changed = listen_start.handle_successful_payment(state, "1", payment)
 
         self.assertTrue(changed)
@@ -406,10 +438,24 @@ class AddAssetFlowTests(unittest.TestCase):
         self.assertEqual(state["pending_invoices"], {})
 
     def test_handle_admin_donations_sends_summary(self):
-        with mock.patch.object(listen_start, "list_recent_donations", return_value=[
-            {"user_id": "1", "stars_amount": 100, "payload_json": "", "created_at": "2024-01-01"}
-        ]), mock.patch.object(listen_start, "donation_totals", return_value={"count": 1, "total": 100}), \
-            mock.patch.object(listen_start, "send_telegram") as mock_send:
+        with (
+            mock.patch.object(
+                listen_start,
+                "list_recent_donations",
+                return_value=[
+                    {
+                        "user_id": "1",
+                        "stars_amount": 100,
+                        "payload_json": "",
+                        "created_at": "2024-01-01",
+                    }
+                ],
+            ),
+            mock.patch.object(
+                listen_start, "donation_totals", return_value={"count": 1, "total": 100}
+            ),
+            mock.patch.object(listen_start, "send_telegram") as mock_send,
+        ):
             listen_start.handle_admin_donations("99")
 
         mock_send.assert_called_once()
@@ -470,13 +516,12 @@ class AddAssetFlowTests(unittest.TestCase):
         update = DummyUpdate(1234, 1234)
         payload = {"chat_id": 1234, "phone_number": "+1555", "is_subscribed": True}
         expected = (
-            "اطلاعات شما در دیتابیس:\n"
-            "• chat_id: 1234\n"
-            "• phone_number: +1555\n"
-            "• subscribed: ✅"
+            "اطلاعات شما در دیتابیس:\n• chat_id: 1234\n• phone_number: +1555\n• subscribed: ✅"
         )
-        with mock.patch.object(listen_start, "describe_backend", return_value="sqlite"), \
-            mock.patch.object(listen_start, "get_subscriber", return_value=payload):
+        with (
+            mock.patch.object(listen_start, "describe_backend", return_value="sqlite"),
+            mock.patch.object(listen_start, "get_subscriber", return_value=payload),
+        ):
             asyncio.run(listen_start.debug_info(update, mock.Mock()))
 
         self.assertEqual(update.effective_message.replies, [expected])

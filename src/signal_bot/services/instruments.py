@@ -1,8 +1,11 @@
 """Instrument definitions and helpers for the Signal Bot."""
+
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from functools import lru_cache
+from pathlib import Path
 from typing import Iterable, List, Sequence
 
 SUPPORTED_QUOTES: Sequence[str] = ("USDT", "USDC", "USD")
@@ -28,26 +31,64 @@ class Instrument:
         )
 
 
-_DEFAULT_INSTRUMENTS: Sequence[Instrument] = (
+_FALLBACK_INSTRUMENTS: Sequence[Instrument] = (
     Instrument("XRPUSDT", "XRP", "XRP", aliases=("RIPPLE",)),
     Instrument("BTCUSDT", "BTC", "BTC", aliases=("BITCOIN",)),
     Instrument("ETHUSDT", "ETH", "ETH", aliases=("ETHEREUM", "ETHER")),
     Instrument("SOLUSDT", "SOL", "SOL", aliases=("SOLANA",)),
 )
+_DEFAULT_SYMBOLS = ("XRP", "BTC", "ETH", "SOL")
+
+
+def _catalog_path() -> Path:
+    return Path(__file__).resolve().parents[3] / "data" / "exchange_pairs.json"
+
+
+def _load_catalog() -> List[Instrument]:
+    try:
+        payload = json.loads(_catalog_path().read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return list(_FALLBACK_INSTRUMENTS)
+    instruments: List[Instrument] = []
+    for item in payload if isinstance(payload, list) else []:
+        if not isinstance(item, dict):
+            continue
+        pair = str(item.get("pair") or "").upper()
+        symbol = str(item.get("symbol") or "").upper()
+        name = str(item.get("name") or symbol)
+        if not pair or not symbol:
+            continue
+        quote = pair[len(symbol) :] if pair.startswith(symbol) else "USDT"
+        if quote not in SUPPORTED_QUOTES:
+            continue
+        aliases = tuple(
+            str(alias).upper() for alias in item.get("aliases", []) if str(alias).strip()
+        )
+        instruments.append(
+            Instrument(
+                pair=pair,
+                symbol=symbol,
+                display_name=name,
+                quote=quote,
+                aliases=aliases,
+            )
+        )
+    return instruments or list(_FALLBACK_INSTRUMENTS)
 
 
 @lru_cache(maxsize=1)
 def get_supported_instruments() -> List[Instrument]:
     """Return the list of base instruments supported by the analysis pipeline."""
 
-    return [Instrument(inst.pair, inst.symbol, inst.display_name, inst.quote, inst.aliases) for inst in _DEFAULT_INSTRUMENTS]
+    return _load_catalog()
 
 
 @lru_cache(maxsize=1)
 def get_default_pairs() -> List[str]:
     """Return the canonical default instrument pairs for broadcasts."""
 
-    return [inst.pair for inst in _DEFAULT_INSTRUMENTS]
+    by_symbol = {inst.symbol: inst.pair for inst in get_supported_instruments()}
+    return [by_symbol[symbol] for symbol in _DEFAULT_SYMBOLS if symbol in by_symbol]
 
 
 def _build_alias_index() -> dict[str, Instrument]:
@@ -76,7 +117,9 @@ def get_instrument_by_symbol(symbol: str) -> Instrument | None:
 def get_instrument_by_pair(pair: str) -> Instrument | None:
     pair_up = pair.upper()
     base_index = {inst.symbol.upper(): inst for inst in get_supported_instruments()}
-    direct = next((inst for inst in get_supported_instruments() if inst.pair.upper() == pair_up), None)
+    direct = next(
+        (inst for inst in get_supported_instruments() if inst.pair.upper() == pair_up), None
+    )
     if direct:
         return direct
 
@@ -89,6 +132,18 @@ def get_instrument_by_pair(pair: str) -> Instrument | None:
         if quote not in SUPPORTED_QUOTES:
             continue
         return inst.with_quote(quote)
+
+    for quote in sorted(SUPPORTED_QUOTES, key=len, reverse=True):
+        if not pair_up.endswith(quote):
+            continue
+        symbol = pair_up[: -len(quote)]
+        if 2 <= len(symbol) <= 15 and symbol.isalnum():
+            return Instrument(
+                pair=pair_up,
+                symbol=symbol,
+                display_name=symbol,
+                quote=quote,
+            )
     return None
 
 

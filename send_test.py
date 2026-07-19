@@ -1,5 +1,7 @@
-import os, requests
+import os
 from pathlib import Path
+
+import requests
 from dotenv import load_dotenv
 
 repo_root = Path(__file__).resolve().parent
